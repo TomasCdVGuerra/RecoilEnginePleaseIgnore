@@ -7,6 +7,7 @@ uniform sampler2D heightMapTex;
 uniform float borderMinHeight;
 uniform ivec2 texSquare; //TODO convert to texture array
 uniform vec4 mapSize; // mapSize, 1.0/mapSize
+uniform mat4 u_mvpMatrix;
 
 const float SMF_TEXSQR_SIZE = 1024.0;
 const vec4 detailPlaneS = vec4(0.005, 0.000, 0.005, 0.5);
@@ -45,6 +46,6 @@ void main() {
 		dot(vertexWorldPos, detailPlaneT)
 	);
 
-	gl_Position = gl_ModelViewProjectionMatrix * vertexWorldPos;
+	gl_Position = u_mvpMatrix * vertexWorldPos;
 }
 

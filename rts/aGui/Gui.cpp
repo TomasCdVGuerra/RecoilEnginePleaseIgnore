@@ -1,6 +1,7 @@
 /* This file is part of the Spring engine (GPL v2 or later), see LICENSE.html */
 
 #include "System/Input/InputHandler.h"
+#include "System/Input/MouseInput.h"
 #include "Gui.h"
 
 #include <SDL_events.h>
@@ -120,10 +121,32 @@ bool Gui::MouseOverElement(const GuiElement* elem, int x, int y) const
 
 bool Gui::HandleEvent(const SDL_Event& ev)
 {
+	SDL_Event scaledEv = ev;
+	switch (ev.type) {
+		case SDL_MOUSEMOTION: {
+			const int2 p = IMouseInput::WindowToPixelCoords(ev.motion.x, ev.motion.y);
+			const int2 d = IMouseInput::WindowToPixelDelta(ev.motion.xrel, ev.motion.yrel);
+			scaledEv.motion.x = p.x;
+			scaledEv.motion.y = p.y;
+			scaledEv.motion.xrel = d.x;
+			scaledEv.motion.yrel = d.y;
+			break;
+		}
+		case SDL_MOUSEBUTTONDOWN:
+		case SDL_MOUSEBUTTONUP: {
+			const int2 p = IMouseInput::WindowToPixelCoords(ev.button.x, ev.button.y);
+			scaledEv.button.x = p.x;
+			scaledEv.button.y = p.y;
+			break;
+		}
+		default:
+			break;
+	}
+
 	ElList::iterator handler = elements.end();
 	for (ElList::iterator it = elements.begin(); it != elements.end(); ++it)
 	{
-		if (it->element->HandleEvent(ev))
+		if (it->element->HandleEvent(scaledEv))
 		{
 			handler = it;
 			break;

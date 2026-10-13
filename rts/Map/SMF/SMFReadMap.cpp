@@ -21,6 +21,7 @@
 #include "Rendering/GL/FBO.h"
 #include "Rendering/GL/PBO.h"
 #include "Rendering/GL/RenderBuffers.h"
+#include "lib/squish/squish.h"
 #include "Rendering/GL/SubState.h"
 #include "Rendering/Shaders/ShaderHandler.h"
 #include "Rendering/Shaders/Shader.h"
@@ -179,14 +180,31 @@ void CSMFReadMap::LoadMinimap()
 	glBindTexture(GL_TEXTURE_2D, minimapTex.GetID());
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, MINIMAP_NUM_MIPMAP - 1);
-	int offset = 0;
-	for (uint32_t i = 0; i < MINIMAP_NUM_MIPMAP; i++) {
-		const int mipsize = 1024 >> i;
-		const int size = ((mipsize + 3) / 4) * ((mipsize + 3) / 4) * 8;
-		glCompressedTexImage2DARB(GL_TEXTURE_2D, i, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, mipsize, mipsize, 0, size, &minimapTexBuf[0] + offset);
-		offset += size;
+
+	bool useCompressed = false;
+#if !defined(__APPLE__)
+	if (GLAD_GL_EXT_texture_compression_s3tc && glCompressedTexImage2D != nullptr) {
+		useCompressed = true;
 	}
+#endif
+
+	if (useCompressed) {
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, MINIMAP_NUM_MIPMAP - 1);
+		int offset = 0;
+		for (uint32_t i = 0; i < MINIMAP_NUM_MIPMAP; i++) {
+			const int mipsize = 1024 >> i;
+			const int size = ((mipsize + 3) / 4) * ((mipsize + 3) / 4) * 8;
+			glCompressedTexImage2D(GL_TEXTURE_2D, i, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, mipsize, mipsize, 0, size, &minimapTexBuf[0] + offset);
+			offset += size;
+		}
+	} else {
+		// Modern Core Profile / macOS safe alternative: decompress DXT1 mip 0 to RGBA8
+		std::vector<uint8_t> rgba(1024 * 1024 * 4);
+		squish::DecompressImage(rgba.data(), 1024, 1024, &minimapTexBuf[0], squish::kDxt1);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1024, 1024, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+		glGenerateMipmap(GL_TEXTURE_2D);
+	}
+	glBindTexture(GL_TEXTURE_2D, 0);
 }
 
 void CSMFReadMap::CreateSpecularTex()

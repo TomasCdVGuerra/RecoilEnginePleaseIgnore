@@ -2983,6 +2983,9 @@ inline void CLuaHandle::DrawScreenCommon(const LuaHashString& cmdStr)
 	if (!cmdStr.GetGlobalFunc(L))
 		return;
 
+	glDisable(GL_DEPTH_TEST);
+	glDepthMask(GL_FALSE);
+
 	lua_pushnumber(L, globalRendering->viewSizeX);
 	lua_pushnumber(L, globalRendering->viewSizeY);
 

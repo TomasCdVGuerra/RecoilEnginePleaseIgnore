@@ -258,19 +258,29 @@ void CglShaderFontRenderer::HandleTextureUpdate(CFontTexture &fnt, bool onlyUplo
 	if (!onlyUpload)
 		fnt.UpdateGlyphAtlasTexture();
 
-	GLint dl = 0;
-	glGetIntegerv(GL_LIST_INDEX, &dl);
-	if (dl == 0)
+	if (PlatformShaderProfile::RequiresCoreShaderHeader())
 	{
 		fnt.UploadGlyphAtlasTextureImpl();
+	}
+	else
+	{
+		GLint dl = 0;
+		glGetIntegerv(GL_LIST_INDEX, &dl);
+		if (dl == 0)
+		{
+			fnt.UploadGlyphAtlasTextureImpl();
+		}
 	}
 }
 
 void CglShaderFontRenderer::PushGLState(const CglFont &fnt)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-	glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT);
+	if (!PlatformShaderProfile::RequiresCoreShaderHeader())
+		glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT);
+
 	glDisable(GL_DEPTH_TEST);
+	glDepthMask(GL_FALSE);
 	glDisable(GL_ALPHA_TEST); // just in case
 	glEnable(GL_BLEND);
 	if (!userDefinedBlending)
@@ -284,13 +294,13 @@ void CglShaderFontRenderer::PushGLState(const CglFont &fnt)
 	{
 		fontShaderColor->Enable();
 		if (PlatformShaderProfile::RequiresCoreShaderHeader())
-			PlatformShaderProfile::UploadCoreMvpMatrix(fontShaderColor.get());
+			PlatformShaderProfile::UploadCoreMvpMatrix(fontShaderColor.get(), true);
 	}
 	else
 	{
 		fontShader->Enable();
 		if (PlatformShaderProfile::RequiresCoreShaderHeader())
-			PlatformShaderProfile::UploadCoreMvpMatrix(fontShader.get());
+			PlatformShaderProfile::UploadCoreMvpMatrix(fontShader.get(), true);
 	}
 }
 
@@ -307,7 +317,8 @@ void CglShaderFontRenderer::PopGLState(const CglFont &fnt)
 
 	glBindTexture(GL_TEXTURE_2D, 0);
 
-	glPopAttrib();
+	if (!PlatformShaderProfile::RequiresCoreShaderHeader())
+		glPopAttrib();
 }
 
 void CglShaderFontRenderer::GetStats(std::array<size_t, 8> &stats) const

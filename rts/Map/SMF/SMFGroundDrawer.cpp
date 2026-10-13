@@ -449,6 +449,10 @@ void CSMFGroundDrawer::DrawBorder(const DrawPass::e drawPass)
 	glPolygonMode(GL_FRONT_AND_BACK, wireframe ? GL_LINE : GL_FILL);
 
 	borderShader->Enable();
+	if (CCamera::GetActive() != nullptr) {
+		const CMatrix44f& mvp = CCamera::GetActive()->GetViewProjectionMatrix();
+		borderShader->SetUniformMatrix4x4("u_mvpMatrix", false, &mvp.m[0]);
+	}
 	borderShader->SetUniform("borderMinHeight", std::min(readMap->GetInitMinHeight(), -500.0f));
 	meshDrawer->DrawBorderMesh(drawPass);
 	borderShader->Disable();

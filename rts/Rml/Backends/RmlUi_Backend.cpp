@@ -154,7 +154,7 @@ bool RmlGui::Initialize()
 	Rml::SetSystemInterface(RmlGui::GetSystemInterface());
 	Rml::SetRenderInterface(RmlGui::GetRenderInterface());
 
-	state->render_interface.SetViewport(winX, winY);
+	state->render_interface.SetViewport(globalRendering->drawableSizeX, globalRendering->drawableSizeY);
 	state->winX = winX;
 	state->winY = winY;
 
@@ -435,9 +435,11 @@ bool RmlGui::ProcessMouseMove(int x, int y, int dx, int dy, int button)
 	if (!RmlInitialized()) {
 		return false;
 	}
+	const int logX = (globalRendering != nullptr && globalRendering->pixelScaleX > 0.0f) ? (int)std::round(x / globalRendering->pixelScaleX) : x;
+	const int logY = (globalRendering != nullptr && globalRendering->pixelScaleY > 0.0f) ? (int)std::round(y / globalRendering->pixelScaleY) : y;
 	bool result = false;
 	for (const auto& context : state->contexts) {
-		result |= !RmlSDLRecoil::EventMouseMove(context, x, y);
+		result |= !RmlSDLRecoil::EventMouseMove(context, logX, logY);
 		if (result) break;
 	}
 	state->inputReceiver.setActive(result);
@@ -452,13 +454,15 @@ bool RmlGui::ProcessMousePress(int x, int y, int button)
 	if (!RmlInitialized()) {
 		return false;
 	}
+	const int logX = (globalRendering != nullptr && globalRendering->pixelScaleX > 0.0f) ? (int)std::round(x / globalRendering->pixelScaleX) : x;
+	const int logY = (globalRendering != nullptr && globalRendering->pixelScaleY > 0.0f) ? (int)std::round(y / globalRendering->pixelScaleY) : y;
 
 	bool result = false;
 	for (const auto& context : state->contexts) {
 		bool handled = false;
 
 		if (!result) {
-			handled = !RmlSDLRecoil::EventMousePress(context, x, y, button);
+			handled = !RmlSDLRecoil::EventMousePress(context, logX, logY, button);
 			result |= handled;
 		}
 
@@ -484,9 +488,11 @@ bool RmlGui::ProcessMouseRelease(int x, int y, int button)
 	if (!RmlInitialized()) {
 		return false;
 	}
+	const int logX = (globalRendering != nullptr && globalRendering->pixelScaleX > 0.0f) ? (int)std::round(x / globalRendering->pixelScaleX) : x;
+	const int logY = (globalRendering != nullptr && globalRendering->pixelScaleY > 0.0f) ? (int)std::round(y / globalRendering->pixelScaleY) : y;
 	bool result = false;
 	for (const auto& context : state->contexts) {
-		result |= !RmlSDLRecoil::EventMouseRelease(context, x, y, button);
+		result |= !RmlSDLRecoil::EventMouseRelease(context, logX, logY, button);
 		if (result) break;
 	}
 	state->inputReceiver.setActive(result);
@@ -567,12 +573,17 @@ bool processContextEvent(Rml::Context* context, const SDL_Event& event)
 
 		case SDL_WINDOWEVENT: {
 			if (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
-				auto x = event.window.data1;
-				auto y = event.window.data2;
+				const auto winX = (globalRendering != nullptr) ? globalRendering->winSizeX : event.window.data1;
+				const auto winY = (globalRendering != nullptr) ? globalRendering->winSizeY : event.window.data2;
+				const auto drawX = (globalRendering != nullptr) ? globalRendering->drawableSizeX : winX;
+				const auto drawY = (globalRendering != nullptr) ? globalRendering->drawableSizeY : winY;
 
-				state->render_interface.SetViewport(x, y);
-				state->winX = x;
-				state->winY = y;
+				state->render_interface.SetViewport(drawX, drawY);
+				state->winX = winX;
+				state->winY = winY;
+				for (auto* ctx : state->contexts) {
+					ctx->SetDimensions({state->winX, state->winY});
+				}
 			}
 		} break;
 

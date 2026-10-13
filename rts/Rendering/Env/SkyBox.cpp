@@ -195,7 +195,7 @@ void CSkyBox::Init(uint32_t textureID, uint32_t xsize, uint32_t ysize, bool conv
 	shader->SetUniform("skybox", 0);
 	shader->Disable();
 
-	valid &= shader->Validate();
+	valid &= shader->IsValid();
 #else
 	valid = true;
 #endif
@@ -256,6 +256,9 @@ void CSkyBox::Draw()
 	skyVAO.Bind();
 	assert(shader->IsValid());
 	shader->Enable();
+
+	const CMatrix44f skyMvp = camera->GetProjectionMatrix() * (view * model);
+	shader->SetUniformMatrix4x4("u_skyMvp", false, &skyMvp.m[0]);
 
 	shader->SetUniform("planeColor",
 		waterRendering->planeColor.x,

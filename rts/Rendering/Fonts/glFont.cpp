@@ -100,14 +100,18 @@ std::shared_ptr<CglFont> CglFont::LoadFont(const std::string& fontFile, int size
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	try {
-		//return (new CglFont(fontFile, size, outlinewidth, outlineweight));
-		auto fnt = FindFont(fontFile, size, outlinewidth, outlineweight);
+		// Scale font raster size and outline width by pixelScaleY for crisp glyphs on Retina / High-DPI
+		const float scale = (globalRendering != nullptr && globalRendering->pixelScaleY > 0.0f) ? globalRendering->pixelScaleY : 1.0f;
+		const int rasterSize = std::max(1, (int)std::round(size * scale));
+		const int rasterOutline = std::max(1, (int)std::round(outlinewidth * scale));
+
+		auto fnt = FindFont(fontFile, rasterSize, rasterOutline, outlineweight);
 		if (fnt)
 			return fnt;
 
 		return std::static_pointer_cast<CglFont>(
 			allFonts.emplace_back(
-				std::make_shared<CglFont>(fontFile, size, outlinewidth, outlineweight)
+				std::make_shared<CglFont>(fontFile, rasterSize, rasterOutline, outlineweight)
 			)
 			.lock()
 		);
@@ -852,8 +856,11 @@ void CglFont::glPrint(float x, float y, float s, const int options, const std::s
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	// s := scale or absolute size?
-	if (options & FONT_SCALE)
+	if (options & FONT_SCALE) {
 		s *= fontSize;
+	} else {
+		s *= (globalRendering != nullptr && globalRendering->pixelScaleY > 0.0f) ? globalRendering->pixelScaleY : 1.0f;
+	}
 
 	float sizeX = s;
 	float sizeY = s;
@@ -1047,8 +1054,11 @@ void CglFont::glPrintTable(float x, float y, float s, const int options, const s
 
 	// s := scale or absolute size?
 	float ss = s;
-	if (options & FONT_SCALE)
+	if (options & FONT_SCALE) {
 		ss *= fontSize;
+	} else {
+		ss *= (globalRendering != nullptr && globalRendering->pixelScaleY > 0.0f) ? globalRendering->pixelScaleY : 1.0f;
+	}
 
 	float sizeX = ss;
 	float sizeY = ss;

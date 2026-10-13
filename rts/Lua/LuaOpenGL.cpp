@@ -25,6 +25,7 @@
 #include "LuaInclude.h"
 #include "LuaContextData.h"
 #include "LuaDisplayLists.h"
+#include "LuaCoreDisplayLists.h"
 #include "LuaFBOs.h"
 #include "LuaFonts.h"
 #include "LuaHandle.h"
@@ -47,6 +48,7 @@
 #include "Map/ReadMap.h"
 #include "Rendering/Fonts/glFont.h"
 #include "Rendering/GlobalRendering.h"
+#include "Rendering/GL/RenderBuffers.h"
 #include "Rendering/LineDrawer.h"
 #include "Rendering/ShadowHandler.h"
 #include "Rendering/LuaObjectDrawer.h"
@@ -264,6 +266,10 @@ void LuaOpenGL::Init()
 		deprecatedGLWarned.reserve(64); // only deprecated calls are logged
 	else if (deprecatedGLWarnLevel >= 2)
 		deprecatedGLWarned.reserve(4096); // deprecated calls are logged along with caller information
+
+#if defined(__APPLE__)
+	LuaCoreDisplayLists::InitCleanupHook();
+#endif
 }
 
 void LuaOpenGL::Free()
@@ -275,6 +281,11 @@ void LuaOpenGL::Free()
 	}
 
 	occlusionQueries.clear();
+
+#if defined(__APPLE__)
+	LuaCoreDisplayLists::Clear();
+	CLuaDisplayLists::SetDeleteListCallback(nullptr);
+#endif
 }
 
 /******************************************************************************/
@@ -321,9 +332,9 @@ bool LuaOpenGL::PushEntries(lua_State* L)
 	REGISTER_LUA_CFUNC(Blending);
 	REGISTER_LUA_CFUNC(BlendEquation);
 	REGISTER_LUA_CFUNC(BlendFunc);
-	if (GLAD_GL_EXT_blend_equation_separate)
+	if (GLAD_GL_EXT_blend_equation_separate || glBlendEquationSeparate != nullptr)
 		REGISTER_LUA_CFUNC(BlendEquationSeparate);
-	if (GLAD_GL_EXT_blend_func_separate)
+	if (GLAD_GL_EXT_blend_func_separate || glBlendFuncSeparate != nullptr)
 		REGISTER_LUA_CFUNC(BlendFuncSeparate);
 
 	REGISTER_LUA_CFUNC(Material);
@@ -831,6 +842,9 @@ void LuaOpenGL::ResetDrawWorldRefraction()
 
 void LuaOpenGL::EnableDrawScreenCommon()
 {
+	glDisable(GL_DEPTH_TEST);
+	glDepthMask(GL_FALSE);
+
 	EnableCommon(DRAW_SCREEN);
 	resetMatrixFunc = ResetScreenMatrices;
 
@@ -851,6 +865,8 @@ void LuaOpenGL::DisableDrawScreenCommon()
 
 void LuaOpenGL::ResetDrawScreenCommon()
 {
+	glDisable(GL_DEPTH_TEST);
+	glDepthMask(GL_FALSE);
 	if (safeMode) {
 		ResetScreenMatrices();
 		ResetGLState();
@@ -982,8 +998,260 @@ void LuaOpenGL::RevertWorldLighting()
 }
 
 
+#if defined(__APPLE__)
+constexpr float RECOIL_DEG_TO_RAD = 3.14159265358979323846f / 180.0f;
+
+struct ImmVertex {
+	float x = 0.0f, y = 0.0f, z = 0.0f;
+	float s = 0.0f, t = 0.0f;
+	SColor color{255, 255, 255, 255};
+};
+
+static std::vector<unsigned int> s_recordingStack;
+static std::vector<CMatrix44f> s_matrixStack2D;
+static std::array<float, 4> s_coreColor = {1.0f, 1.0f, 1.0f, 1.0f};
+
+static inline CMatrix44f GetCurrent2DMatrix()
+{
+	if (s_matrixStack2D.empty())
+		return CMatrix44f::Identity();
+	return s_matrixStack2D.back();
+}
+
+static bool s_inBeginEnd = false;
+static GLenum s_beginEndMode = 0;
+static std::vector<ImmVertex> s_immVertices;
+
+static bool s_texEnabled = false;
+static GLuint s_currentBoundTex = 0;
+static float s_currentTexCoords[2] = {0.0f, 0.0f};
+
+static void DrawCoreBatch(const CoreDrawBatch& batch)
+{
+	glDisable(GL_DEPTH_TEST);
+	glDepthMask(GL_FALSE);
+
+	PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+
+	if (batch.hasTexture) {
+		if (batch.texturedVerts.empty())
+			return;
+		glActiveTexture(GL_TEXTURE0);
+		if (batch.textureId != 0) {
+			glBindTexture(GL_TEXTURE_2D, batch.textureId);
+		} else if (s_currentBoundTex != 0) {
+			glBindTexture(GL_TEXTURE_2D, s_currentBoundTex);
+		} else if (glGetIntegerv != nullptr) {
+			GLint bt = 0;
+			glGetIntegerv(GL_TEXTURE_BINDING_2D, &bt);
+			if (bt != 0)
+				glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(bt));
+		}
+		auto& rb = RenderBuffer::GetTypedRenderBuffer<VA_TYPE_2DTC>();
+		rb.AssertSubmission();
+		auto& sh = rb.GetShader();
+		sh.Enable();
+		sh.SetUniform("tex", 0);
+		PlatformShaderProfile::UploadCoreMvpMatrix(&sh, true);
+		for (size_t i = 0; i + 2 < batch.texturedVerts.size(); i += 3) {
+			rb.AddTriangle(
+				batch.texturedVerts[i + 0],
+				batch.texturedVerts[i + 1],
+				batch.texturedVerts[i + 2]
+			);
+		}
+		rb.DrawElements(GL_TRIANGLES);
+		sh.Disable();
+	} else {
+		if (batch.untexturedVerts.empty())
+			return;
+		auto& rb = RenderBuffer::GetTypedRenderBuffer<VA_TYPE_2DC>();
+		rb.AssertSubmission();
+		auto& sh = rb.GetShader();
+		sh.Enable();
+		PlatformShaderProfile::UploadCoreMvpMatrix(&sh, true);
+		for (size_t i = 0; i + 2 < batch.untexturedVerts.size(); i += 3) {
+			rb.AddTriangle(
+				batch.untexturedVerts[i + 0],
+				batch.untexturedVerts[i + 1],
+				batch.untexturedVerts[i + 2]
+			);
+		}
+		rb.DrawElements(GL_TRIANGLES);
+		sh.Disable();
+	}
+}
+
+static void ExecuteCoreDisplayList(const CoreDisplayList& dlist)
+{
+	glDisable(GL_DEPTH_TEST);
+	glDepthMask(GL_FALSE);
+
+	const size_t initialMatrixStackSize = s_matrixStack2D.size();
+	for (const auto& cmd : dlist.commands) {
+		switch (cmd.type) {
+			case CoreDListCmd::CMD_BIND_TEXTURE:
+				if (cmd.texture.enabled && cmd.texture.id != 0) {
+					glActiveTexture(GL_TEXTURE0);
+					glBindTexture(cmd.texture.target, cmd.texture.id);
+					s_currentBoundTex = cmd.texture.id;
+					s_texEnabled = true;
+				} else {
+					glActiveTexture(GL_TEXTURE0);
+					glBindTexture(GL_TEXTURE_2D, 0);
+					s_currentBoundTex = 0;
+					s_texEnabled = false;
+				}
+				break;
+			case CoreDListCmd::CMD_SET_BLENDING:
+				if (cmd.blending.enabled) {
+					glEnable(GL_BLEND);
+					glBlendFunc(cmd.blending.src, cmd.blending.dst);
+				} else {
+					glDisable(GL_BLEND);
+				}
+				break;
+			case CoreDListCmd::CMD_PUSH_MATRIX:
+				s_matrixStack2D.push_back(GetCurrent2DMatrix());
+				PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+				break;
+			case CoreDListCmd::CMD_POP_MATRIX:
+				if (s_matrixStack2D.size() > 1)
+					s_matrixStack2D.pop_back();
+				PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+				break;
+			case CoreDListCmd::CMD_TRANSLATE:
+				s_matrixStack2D.back().Translate(cmd.transform.x, cmd.transform.y, cmd.transform.z);
+				PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+				break;
+			case CoreDListCmd::CMD_SCALE:
+				s_matrixStack2D.back().Scale(cmd.transform.x, cmd.transform.y, cmd.transform.z);
+				PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+				break;
+			case CoreDListCmd::CMD_ROTATE: {
+				float3 axis(cmd.transform.x, cmd.transform.y, cmd.transform.z);
+				if (axis.SqLength() > 0.0f)
+					axis.Normalize();
+				else
+					axis = float3(0.0f, 0.0f, 1.0f);
+				s_matrixStack2D.back().Rotate(cmd.transform.angle * RECOIL_DEG_TO_RAD, axis);
+				PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+				break;
+			}
+			case CoreDListCmd::CMD_LOAD_IDENTITY:
+				s_matrixStack2D.back().LoadIdentity();
+				PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+				break;
+			case CoreDListCmd::CMD_DRAW_BATCH:
+				DrawCoreBatch(cmd.batch);
+				break;
+		}
+	}
+	while (s_matrixStack2D.size() > initialMatrixStackSize) {
+		s_matrixStack2D.pop_back();
+	}
+	PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+}
+
+static void FlushBeginEndBatch(GLenum primMode)
+{
+	if (s_immVertices.empty())
+		return;
+
+	GLint boundTex = 0;
+	if (glGetIntegerv != nullptr) {
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &boundTex);
+	}
+	GLuint activeTex = static_cast<GLuint>(boundTex);
+	if (activeTex == 0 && s_currentBoundTex != 0) {
+		activeTex = s_currentBoundTex;
+	}
+
+	bool hasUVs = false;
+	for (const auto& iv : s_immVertices) {
+		if (iv.s != 0.0f || iv.t != 0.0f) {
+			hasUVs = true;
+			break;
+		}
+	}
+
+	const bool useTexture = (s_texEnabled || activeTex != 0 || hasUVs);
+
+	CoreDrawBatch batch;
+	batch.hasTexture = useTexture;
+	batch.textureId = activeTex;
+
+	auto addTri = [&](const ImmVertex& v0, const ImmVertex& v1, const ImmVertex& v2) {
+		if (useTexture) {
+			batch.texturedVerts.push_back({ v0.x, v0.y, v0.s, v0.t, v0.color });
+			batch.texturedVerts.push_back({ v1.x, v1.y, v1.s, v1.t, v1.color });
+			batch.texturedVerts.push_back({ v2.x, v2.y, v2.s, v2.t, v2.color });
+		} else {
+			batch.untexturedVerts.push_back({ v0.x, v0.y, v0.color });
+			batch.untexturedVerts.push_back({ v1.x, v1.y, v1.color });
+			batch.untexturedVerts.push_back({ v2.x, v2.y, v2.color });
+		}
+	};
+
+	if (primMode == GL_QUADS) {
+		for (size_t i = 0; i + 3 < s_immVertices.size(); i += 4) {
+			addTri(s_immVertices[i + 0], s_immVertices[i + 1], s_immVertices[i + 2]);
+			addTri(s_immVertices[i + 0], s_immVertices[i + 2], s_immVertices[i + 3]);
+		}
+	} else if (primMode == GL_TRIANGLES) {
+		for (size_t i = 0; i + 2 < s_immVertices.size(); i += 3) {
+			addTri(s_immVertices[i + 0], s_immVertices[i + 1], s_immVertices[i + 2]);
+		}
+	} else if (primMode == GL_TRIANGLE_STRIP && s_immVertices.size() >= 3) {
+		for (size_t i = 0; i + 2 < s_immVertices.size(); ++i) {
+			if (i % 2 == 0) {
+				addTri(s_immVertices[i + 0], s_immVertices[i + 1], s_immVertices[i + 2]);
+			} else {
+				addTri(s_immVertices[i + 1], s_immVertices[i + 0], s_immVertices[i + 2]);
+			}
+		}
+	} else if ((primMode == GL_TRIANGLE_FAN || primMode == GL_POLYGON) && s_immVertices.size() >= 3) {
+		for (size_t i = 1; i + 1 < s_immVertices.size(); ++i) {
+			addTri(s_immVertices[0], s_immVertices[i], s_immVertices[i + 1]);
+		}
+	}
+
+	if (!s_recordingStack.empty()) {
+		CoreDListCmd cmd;
+		cmd.type = CoreDListCmd::CMD_DRAW_BATCH;
+		cmd.batch = std::move(batch);
+		LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+	} else {
+		DrawCoreBatch(batch);
+	}
+
+	s_immVertices.clear();
+}
+
+static inline void RecordImmVertex(float x, float y, float z)
+{
+	if (!s_inBeginEnd)
+		return;
+	ImmVertex iv;
+	iv.x = x;
+	iv.y = y;
+	iv.z = z;
+	iv.s = s_currentTexCoords[0];
+	iv.t = s_currentTexCoords[1];
+	const uint8_t r = static_cast<uint8_t>(std::clamp(s_coreColor[0], 0.0f, 1.0f) * 255.0f);
+	const uint8_t g = static_cast<uint8_t>(std::clamp(s_coreColor[1], 0.0f, 1.0f) * 255.0f);
+	const uint8_t b = static_cast<uint8_t>(std::clamp(s_coreColor[2], 0.0f, 1.0f) * 255.0f);
+	const uint8_t a = static_cast<uint8_t>(std::clamp(s_coreColor[3], 0.0f, 1.0f) * 255.0f);
+	iv.color = SColor(r, g, b, a);
+	s_immVertices.push_back(iv);
+}
+#endif
+
 void LuaOpenGL::SetupScreenMatrices()
 {
+	glDisable(GL_DEPTH_TEST);
+	glDepthMask(GL_FALSE);
+
 	glLightModeli(GL_LIGHT_MODEL_LOCAL_VIEWER, GL_TRUE);
 
 	glMatrixMode(GL_PROJECTION);
@@ -991,6 +1259,18 @@ void LuaOpenGL::SetupScreenMatrices()
 
 	glMatrixMode(GL_MODELVIEW);
 	glLoadMatrixf(&globalRendering->screenViewMatrix.m[0]);
+
+#if defined(__APPLE__)
+	s_matrixStack2D.clear();
+	s_matrixStack2D.push_back(CMatrix44f::Identity());
+	PlatformShaderProfile::SetActive2DMatrix(CMatrix44f::Identity());
+	s_texEnabled = false;
+	s_currentBoundTex = 0;
+	s_currentTexCoords[0] = 0.0f;
+	s_currentTexCoords[1] = 0.0f;
+	s_inBeginEnd = false;
+	s_immVertices.clear();
+#endif
 }
 
 void LuaOpenGL::RevertScreenMatrices()
@@ -2470,6 +2750,30 @@ int LuaOpenGL::BeginEnd(lua_State* L)
 		WorkaroundATIPointSizeBug();
 	}
 
+#if defined(__APPLE__)
+	if (globalRenderingInfo.glContextIsCore) {
+		const bool prevInBeginEnd = s_inBeginEnd;
+		const GLenum prevMode = s_beginEndMode;
+		s_inBeginEnd = true;
+		s_beginEndMode = primMode;
+		s_immVertices.clear();
+
+		const int error = lua_pcall(L, (args - 2), 0, 0);
+
+		s_inBeginEnd = prevInBeginEnd;
+		s_beginEndMode = prevMode;
+
+		if (error != 0) {
+			LOG_L(L_ERROR, "gl.BeginEnd: error(%i) = %s",
+					error, lua_tostring(L, -1));
+			lua_error(L);
+		}
+
+		FlushBeginEndBatch(primMode);
+		return 0;
+	}
+#endif
+
 	// call the function
 	glBegin(primMode);
 	const int error = lua_pcall(L, (args - 2), 0, 0);
@@ -2528,16 +2832,25 @@ int LuaOpenGL::Vertex(lua_State* L)
 		const float y = lua_tofloat(L, -1);
 		lua_rawgeti(L, 1, 3);
 		if (!lua_isnumber(L, -1)) {
+#if defined(__APPLE__)
+			RecordImmVertex(x, y, 0.0f);
+#endif
 			glVertex2f(x, y);
 			return 0;
 		}
 		const float z = lua_tofloat(L, -1);
 		lua_rawgeti(L, 1, 4);
 		if (!lua_isnumber(L, -1)) {
+#if defined(__APPLE__)
+			RecordImmVertex(x, y, z);
+#endif
 			glVertex3f(x, y, z);
 			return 0;
 		}
 		const float w = lua_tofloat(L, -1);
+#if defined(__APPLE__)
+		RecordImmVertex(x, y, z);
+#endif
 		glVertex4f(x, y, z, w);
 		return 0;
 	}
@@ -2546,11 +2859,17 @@ int LuaOpenGL::Vertex(lua_State* L)
 		const float x = luaL_checkfloat(L, 1);
 		const float y = luaL_checkfloat(L, 2);
 		const float z = luaL_checkfloat(L, 3);
+#if defined(__APPLE__)
+		RecordImmVertex(x, y, z);
+#endif
 		glVertex3f(x, y, z);
 	}
 	else if (args == 2) {
 		const float x = luaL_checkfloat(L, 1);
 		const float y = luaL_checkfloat(L, 2);
+#if defined(__APPLE__)
+		RecordImmVertex(x, y, 0.0f);
+#endif
 		glVertex2f(x, y);
 	}
 	else if (args == 4) {
@@ -2558,6 +2877,9 @@ int LuaOpenGL::Vertex(lua_State* L)
 		const float y = luaL_checkfloat(L, 2);
 		const float z = luaL_checkfloat(L, 3);
 		const float w = luaL_checkfloat(L, 4);
+#if defined(__APPLE__)
+		RecordImmVertex(x, y, z);
+#endif
 		glVertex4f(x, y, z, w);
 	}
 	else {
@@ -2649,6 +2971,10 @@ int LuaOpenGL::TexCoord(lua_State* L)
 	if (args == 1) {
 		if (lua_isnumber(L, 1)) {
 			const float x = lua_tofloat(L, 1);
+#if defined(__APPLE__)
+			s_currentTexCoords[0] = x;
+			s_currentTexCoords[1] = 0.0f;
+#endif
 			glTexCoord1f(x);
 			return 0;
 		}
@@ -2662,10 +2988,18 @@ int LuaOpenGL::TexCoord(lua_State* L)
 		const float x = lua_tofloat(L, -1);
 		lua_rawgeti(L, 1, 2);
 		if (!lua_isnumber(L, -1)) {
+#if defined(__APPLE__)
+			s_currentTexCoords[0] = x;
+			s_currentTexCoords[1] = 0.0f;
+#endif
 			glTexCoord1f(x);
 			return 0;
 		}
 		const float y = lua_tofloat(L, -1);
+#if defined(__APPLE__)
+		s_currentTexCoords[0] = x;
+		s_currentTexCoords[1] = y;
+#endif
 		lua_rawgeti(L, 1, 3);
 		if (!lua_isnumber(L, -1)) {
 			glTexCoord2f(x, y);
@@ -2685,12 +3019,20 @@ int LuaOpenGL::TexCoord(lua_State* L)
 	if (args == 2) {
 		const float x = luaL_checkfloat(L, 1);
 		const float y = luaL_checkfloat(L, 2);
+#if defined(__APPLE__)
+		s_currentTexCoords[0] = x;
+		s_currentTexCoords[1] = y;
+#endif
 		glTexCoord2f(x, y);
 	}
 	else if (args == 3) {
 		const float x = luaL_checkfloat(L, 1);
 		const float y = luaL_checkfloat(L, 2);
 		const float z = luaL_checkfloat(L, 3);
+#if defined(__APPLE__)
+		s_currentTexCoords[0] = x;
+		s_currentTexCoords[1] = y;
+#endif
 		glTexCoord3f(x, y, z);
 	}
 	else if (args == 4) {
@@ -2698,6 +3040,10 @@ int LuaOpenGL::TexCoord(lua_State* L)
 		const float y = luaL_checkfloat(L, 2);
 		const float z = luaL_checkfloat(L, 3);
 		const float w = luaL_checkfloat(L, 4);
+#if defined(__APPLE__)
+		s_currentTexCoords[0] = x;
+		s_currentTexCoords[1] = y;
+#endif
 		glTexCoord4f(x, y, z, w);
 	}
 	else {
@@ -2751,6 +3097,12 @@ int LuaOpenGL::MultiTexCoord(lua_State* L)
 	if (args == 1) {
 		if (lua_isnumber(L, 2)) {
 			const float x = lua_tofloat(L, 2);
+#if defined(__APPLE__)
+			if (texNum == 0) {
+				s_currentTexCoords[0] = x;
+				s_currentTexCoords[1] = 0.0f;
+			}
+#endif
 			glMultiTexCoord1f(texUnit, x);
 			return 0;
 		}
@@ -2764,10 +3116,22 @@ int LuaOpenGL::MultiTexCoord(lua_State* L)
 		const float x = lua_tofloat(L, -1);
 		lua_rawgeti(L, 2, 2);
 		if (!lua_isnumber(L, -1)) {
+#if defined(__APPLE__)
+			if (texNum == 0) {
+				s_currentTexCoords[0] = x;
+				s_currentTexCoords[1] = 0.0f;
+			}
+#endif
 			glMultiTexCoord1f(texUnit, x);
 			return 0;
 		}
 		const float y = lua_tofloat(L, -1);
+#if defined(__APPLE__)
+		if (texNum == 0) {
+			s_currentTexCoords[0] = x;
+			s_currentTexCoords[1] = y;
+		}
+#endif
 		lua_rawgeti(L, 2, 3);
 		if (!lua_isnumber(L, -1)) {
 			glMultiTexCoord2f(texUnit, x, y);
@@ -2787,6 +3151,12 @@ int LuaOpenGL::MultiTexCoord(lua_State* L)
 	if (args == 2) {
 		const float x = luaL_checkfloat(L, 2);
 		const float y = luaL_checkfloat(L, 3);
+#if defined(__APPLE__)
+		if (texNum == 0) {
+			s_currentTexCoords[0] = x;
+			s_currentTexCoords[1] = y;
+		}
+#endif
 		glMultiTexCoord2f(texUnit, x, y);
 	}
 	else if (args == 3) {
@@ -2904,6 +3274,54 @@ int LuaOpenGL::Rect(lua_State* L)
 	const float y1 = luaL_checkfloat(L, 2);
 	const float x2 = luaL_checkfloat(L, 3);
 	const float y2 = luaL_checkfloat(L, 4);
+
+#if defined(__APPLE__)
+	if (globalRenderingInfo.glContextIsCore) {
+		const uint8_t r = static_cast<uint8_t>(std::clamp(color[0], 0.0f, 1.0f) * 255.0f);
+		const uint8_t g = static_cast<uint8_t>(std::clamp(color[1], 0.0f, 1.0f) * 255.0f);
+		const uint8_t b = static_cast<uint8_t>(std::clamp(color[2], 0.0f, 1.0f) * 255.0f);
+		const uint8_t a = static_cast<uint8_t>(std::clamp(color[3], 0.0f, 1.0f) * 255.0f);
+		const SColor col(r, g, b, a);
+
+		if (!s_recordingStack.empty()) {
+			CoreDListCmd cmd;
+			cmd.type = CoreDListCmd::CMD_DRAW_BATCH;
+			cmd.batch.hasTexture = false;
+			cmd.batch.untexturedVerts.push_back({ x1, y1, col });
+			cmd.batch.untexturedVerts.push_back({ x2, y1, col });
+			cmd.batch.untexturedVerts.push_back({ x2, y2, col });
+
+			cmd.batch.untexturedVerts.push_back({ x1, y1, col });
+			cmd.batch.untexturedVerts.push_back({ x2, y2, col });
+			cmd.batch.untexturedVerts.push_back({ x1, y2, col });
+			LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+			return 0;
+		}
+
+		glDisable(GL_DEPTH_TEST);
+		glDepthMask(GL_FALSE);
+		PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+		auto& rb = RenderBuffer::GetTypedRenderBuffer<VA_TYPE_2DC>();
+		rb.AssertSubmission();
+		auto& sh = rb.GetShader();
+		sh.Enable();
+		PlatformShaderProfile::UploadCoreMvpMatrix(&sh, true);
+		rb.AddTriangle(
+			{ x1, y1, col },
+			{ x2, y1, col },
+			{ x2, y2, col }
+		);
+		rb.AddTriangle(
+			{ x1, y1, col },
+			{ x2, y2, col },
+			{ x1, y2, col }
+		);
+		rb.DrawElements(GL_TRIANGLES);
+		sh.Disable();
+		return 0;
+	}
+#endif
+
 	glRectf(x1, y1, x2, y2);
 	return 0;
 }
@@ -2944,11 +3362,12 @@ int LuaOpenGL::TexRect(lua_State* L)
 	// Spring's textures get loaded with a vertical flip
 	// We change that for the default settings.
 
+	float s1 = 0.0f;
+	float t1 = 1.0f;
+	float s2 = 1.0f;
+	float t2 = 0.0f;
+
 	if (args <= 6) {
-		float s1 = 0.0f;
-		float t1 = 1.0f;
-		float s2 = 1.0f;
-		float t2 = 0.0f;
 		if ((args >= 5) && luaL_optboolean(L, 5, false)) {
 			// flip s-coords
 			s1 = 1.0f;
@@ -2959,20 +3378,75 @@ int LuaOpenGL::TexRect(lua_State* L)
 			t1 = 0.0f;
 			t2 = 1.0f;
 		}
-		glBegin(GL_QUADS); {
-			glTexCoord2f(s1, t1); glVertex2f(x1, y1);
-			glTexCoord2f(s2, t1); glVertex2f(x2, y1);
-			glTexCoord2f(s2, t2); glVertex2f(x2, y2);
-			glTexCoord2f(s1, t2); glVertex2f(x1, y2);
-		}
-		glEnd();
-		return 0;
+	} else {
+		s1 = luaL_checkfloat(L, 5);
+		t1 = luaL_checkfloat(L, 6);
+		s2 = luaL_checkfloat(L, 7);
+		t2 = luaL_checkfloat(L, 8);
 	}
 
-	const float s1 = luaL_checkfloat(L, 5);
-	const float t1 = luaL_checkfloat(L, 6);
-	const float s2 = luaL_checkfloat(L, 7);
-	const float t2 = luaL_checkfloat(L, 8);
+#if defined(__APPLE__)
+	if (globalRenderingInfo.glContextIsCore) {
+		const uint8_t r = static_cast<uint8_t>(std::clamp(color[0], 0.0f, 1.0f) * 255.0f);
+		const uint8_t g = static_cast<uint8_t>(std::clamp(color[1], 0.0f, 1.0f) * 255.0f);
+		const uint8_t b = static_cast<uint8_t>(std::clamp(color[2], 0.0f, 1.0f) * 255.0f);
+		const uint8_t a = static_cast<uint8_t>(std::clamp(color[3], 0.0f, 1.0f) * 255.0f);
+		const SColor col(r, g, b, a);
+
+		GLint boundTex = 0;
+		if (glGetIntegerv != nullptr) {
+			glGetIntegerv(GL_TEXTURE_BINDING_2D, &boundTex);
+		}
+		GLuint activeTex = static_cast<GLuint>(boundTex);
+		if (activeTex == 0 && s_currentBoundTex != 0) {
+			activeTex = s_currentBoundTex;
+		}
+
+		if (!s_recordingStack.empty()) {
+			CoreDListCmd cmd;
+			cmd.type = CoreDListCmd::CMD_DRAW_BATCH;
+			cmd.batch.hasTexture = true;
+			cmd.batch.textureId = activeTex;
+			cmd.batch.texturedVerts.push_back({ x1, y1, s1, t1, col });
+			cmd.batch.texturedVerts.push_back({ x2, y1, s2, t1, col });
+			cmd.batch.texturedVerts.push_back({ x2, y2, s2, t2, col });
+
+			cmd.batch.texturedVerts.push_back({ x1, y1, s1, t1, col });
+			cmd.batch.texturedVerts.push_back({ x2, y2, s2, t2, col });
+			cmd.batch.texturedVerts.push_back({ x1, y2, s1, t2, col });
+			LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+			return 0;
+		}
+
+		glDisable(GL_DEPTH_TEST);
+		glDepthMask(GL_FALSE);
+		glActiveTexture(GL_TEXTURE0);
+		if (activeTex != 0) {
+			glBindTexture(GL_TEXTURE_2D, activeTex);
+		}
+		PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+		auto& rb = RenderBuffer::GetTypedRenderBuffer<VA_TYPE_2DTC>();
+		rb.AssertSubmission();
+		auto& sh = rb.GetShader();
+		sh.Enable();
+		sh.SetUniform("tex", 0);
+		PlatformShaderProfile::UploadCoreMvpMatrix(&sh, true);
+		rb.AddTriangle(
+			{ x1, y1, s1, t1, col },
+			{ x2, y1, s2, t1, col },
+			{ x2, y2, s2, t2, col }
+		);
+		rb.AddTriangle(
+			{ x1, y1, s1, t1, col },
+			{ x2, y2, s2, t2, col },
+			{ x1, y2, s1, t2, col }
+		);
+		rb.DrawElements(GL_TRIANGLES);
+		sh.Disable();
+		return 0;
+	}
+#endif
+
 	glBegin(GL_QUADS); {
 		glTexCoord2f(s1, t1); glVertex2f(x1, y1);
 		glTexCoord2f(s2, t1); glVertex2f(x2, y1);
@@ -3092,6 +3566,9 @@ int LuaOpenGL::Color(lua_State* L)
 	}
 
 	glColor4fv(color.data());
+#if defined(__APPLE__)
+	s_coreColor = color;
+#endif
 
 	return 0;
 }
@@ -3588,6 +4065,22 @@ int LuaOpenGL::Blending(lua_State* L)
 	else {
 		luaL_error(L, "Incorrect arguments to gl.Blending()");
 	}
+
+#if defined(__APPLE__)
+	if (!s_recordingStack.empty()) {
+		GLint src = GL_SRC_ALPHA, dst = GL_ONE_MINUS_SRC_ALPHA;
+		if (glGetIntegerv != nullptr) {
+			glGetIntegerv(GL_BLEND_SRC_RGB, &src);
+			glGetIntegerv(GL_BLEND_DST_RGB, &dst);
+		}
+		CoreDListCmd cmd;
+		cmd.type = CoreDListCmd::CMD_SET_BLENDING;
+		cmd.blending.enabled = (glIsEnabled != nullptr) ? (glIsEnabled(GL_BLEND) == GL_TRUE) : true;
+		cmd.blending.src = static_cast<GLenum>(src);
+		cmd.blending.dst = static_cast<GLenum>(dst);
+		LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+	}
+#endif
 	return 0;
 }
 
@@ -3616,6 +4109,16 @@ int LuaOpenGL::BlendFunc(lua_State* L)
 	const GLenum src = (GLenum)luaL_checkint(L, 1);
 	const GLenum dst = (GLenum)luaL_checkint(L, 2);
 	glBlendFunc(src, dst);
+#if defined(__APPLE__)
+	if (!s_recordingStack.empty()) {
+		CoreDListCmd cmd;
+		cmd.type = CoreDListCmd::CMD_SET_BLENDING;
+		cmd.blending.enabled = true;
+		cmd.blending.src = src;
+		cmd.blending.dst = dst;
+		LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+	}
+#endif
 	return 0;
 }
 
@@ -4137,8 +4640,31 @@ int LuaOpenGL::Texture(lua_State* L)
 	if (lua_isboolean(L, nextArg)) {
 		if (lua_toboolean(L, nextArg)) {
 			glEnable(GL_TEXTURE_2D);
+#if defined(__APPLE__)
+			s_texEnabled = true;
+			if (!s_recordingStack.empty() && s_currentBoundTex != 0) {
+				CoreDListCmd cmd;
+				cmd.type = CoreDListCmd::CMD_BIND_TEXTURE;
+				cmd.texture.target = GL_TEXTURE_2D;
+				cmd.texture.id = s_currentBoundTex;
+				cmd.texture.enabled = true;
+				LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+			}
+#endif
 		} else {
 			glDisable(GL_TEXTURE_2D);
+#if defined(__APPLE__)
+			s_texEnabled = false;
+			s_currentBoundTex = 0;
+			if (!s_recordingStack.empty()) {
+				CoreDListCmd cmd;
+				cmd.type = CoreDListCmd::CMD_BIND_TEXTURE;
+				cmd.texture.target = GL_TEXTURE_2D;
+				cmd.texture.id = 0;
+				cmd.texture.enabled = false;
+				LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+			}
+#endif
 		}
 
 		if (texUnit != GL_TEXTURE0)
@@ -4163,6 +4689,24 @@ int LuaOpenGL::Texture(lua_State* L)
 
 		tex.Enable(true);
 		tex.Bind();
+#if defined(__APPLE__)
+		s_texEnabled = true;
+		s_currentBoundTex = tex.GetTextureID();
+		if (s_currentBoundTex == 0 && glGetIntegerv != nullptr) {
+			GLint bt = 0;
+			glGetIntegerv(GL_TEXTURE_BINDING_2D, &bt);
+			s_currentBoundTex = static_cast<GLuint>(bt);
+		}
+		const GLuint target = tex.GetTextureTarget() != 0 ? tex.GetTextureTarget() : GL_TEXTURE_2D;
+		if (!s_recordingStack.empty()) {
+			CoreDListCmd cmd;
+			cmd.type = CoreDListCmd::CMD_BIND_TEXTURE;
+			cmd.texture.target = target;
+			cmd.texture.id = s_currentBoundTex;
+			cmd.texture.enabled = true;
+			LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+		}
+#endif
 	} else {
 		lua_pushboolean(L, false);
 	}
@@ -5368,6 +5912,18 @@ int LuaOpenGL::Translate(lua_State* L)
 	const float x = luaL_checkfloat(L, 1);
 	const float y = luaL_checkfloat(L, 2);
 	const float z = luaL_checkfloat(L, 3);
+#if defined(__APPLE__)
+	if (!s_matrixStack2D.empty()) {
+		s_matrixStack2D.back().Translate(x, y, z);
+		PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+	}
+	if (!s_recordingStack.empty()) {
+		CoreDListCmd cmd;
+		cmd.type = CoreDListCmd::CMD_TRANSLATE;
+		cmd.transform.x = x; cmd.transform.y = y; cmd.transform.z = z;
+		LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+	}
+#endif
 	glTranslatef(x, y, z);
 	return 0;
 }
@@ -5386,6 +5942,18 @@ int LuaOpenGL::Scale(lua_State* L)
 	const float x = luaL_checkfloat(L, 1);
 	const float y = luaL_checkfloat(L, 2);
 	const float z = luaL_checkfloat(L, 3);
+#if defined(__APPLE__)
+	if (!s_matrixStack2D.empty()) {
+		s_matrixStack2D.back().Scale(x, y, z);
+		PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+	}
+	if (!s_recordingStack.empty()) {
+		CoreDListCmd cmd;
+		cmd.type = CoreDListCmd::CMD_SCALE;
+		cmd.transform.x = x; cmd.transform.y = y; cmd.transform.z = z;
+		LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+	}
+#endif
 	glScalef(x, y, z);
 	return 0;
 }
@@ -5406,6 +5974,23 @@ int LuaOpenGL::Rotate(lua_State* L)
 	const float x = luaL_checkfloat(L, 2);
 	const float y = luaL_checkfloat(L, 3);
 	const float z = luaL_checkfloat(L, 4);
+#if defined(__APPLE__)
+	if (!s_matrixStack2D.empty()) {
+		float3 axis(x, y, z);
+		if (axis.SqLength() > 0.0f)
+			axis.Normalize();
+		else
+			axis = float3(0.0f, 0.0f, 1.0f);
+		s_matrixStack2D.back().Rotate(r * RECOIL_DEG_TO_RAD, axis);
+		PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+	}
+	if (!s_recordingStack.empty()) {
+		CoreDListCmd cmd;
+		cmd.type = CoreDListCmd::CMD_ROTATE;
+		cmd.transform.angle = r; cmd.transform.x = x; cmd.transform.y = y; cmd.transform.z = z;
+		LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+	}
+#endif
 	glRotatef(r, x, y, z);
 	return 0;
 }
@@ -5646,6 +6231,17 @@ int LuaOpenGL::LoadIdentity(lua_State* L)
 	if (args != 0) {
 		luaL_error(L, "gl.LoadIdentity takes no arguments");
 	}
+#if defined(__APPLE__)
+	if (!s_matrixStack2D.empty()) {
+		s_matrixStack2D.back().LoadIdentity();
+		PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+	}
+	if (!s_recordingStack.empty()) {
+		CoreDListCmd cmd;
+		cmd.type = CoreDListCmd::CMD_LOAD_IDENTITY;
+		LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+	}
+#endif
 	glLoadIdentity();
 	return 0;
 }
@@ -5708,6 +6304,12 @@ int LuaOpenGL::LoadMatrix(lua_State* L)
 	if (luaType == LUA_TSTRING) {
 		const CMatrix44f* matptr = LuaOpenGLUtils::GetNamedMatrix(lua_tostring(L, 1));
 		if (matptr != NULL) {
+#if defined(__APPLE__)
+			if (!s_matrixStack2D.empty()) {
+				s_matrixStack2D.back() = *matptr;
+				PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+			}
+#endif
 			glLoadMatrixf(*matptr);
 		} else {
 			luaL_error(L, "Incorrect arguments to gl.LoadMatrix()");
@@ -5725,6 +6327,14 @@ int LuaOpenGL::LoadMatrix(lua_State* L)
 				matrix[i-1] = (GLfloat)luaL_checknumber(L, i);
 			}
 		}
+#if defined(__APPLE__)
+		if (!s_matrixStack2D.empty()) {
+			CMatrix44f mat;
+			std::copy(matrix, matrix + 16, &mat[0]);
+			s_matrixStack2D.back() = mat;
+			PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+		}
+#endif
 		glLoadMatrixf(matrix);
 	}
 	return 0;
@@ -5767,6 +6377,12 @@ int LuaOpenGL::MultMatrix(lua_State* L)
 	if (luaType == LUA_TSTRING) {
 		const CMatrix44f* matptr = LuaOpenGLUtils::GetNamedMatrix(lua_tostring(L, 1));
 		if (matptr != NULL) {
+#if defined(__APPLE__)
+			if (!s_matrixStack2D.empty()) {
+				s_matrixStack2D.back() *= *matptr;
+				PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+			}
+#endif
 			glMultMatrixf(*matptr);
 		} else {
 			luaL_error(L, "Incorrect arguments to gl.MultMatrix()");
@@ -5784,6 +6400,14 @@ int LuaOpenGL::MultMatrix(lua_State* L)
 				matrix[i-1] = (GLfloat)luaL_checknumber(L, i);
 			}
 		}
+#if defined(__APPLE__)
+		if (!s_matrixStack2D.empty()) {
+			CMatrix44f mat;
+			std::copy(matrix, matrix + 16, &mat[0]);
+			s_matrixStack2D.back() *= mat;
+			PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+		}
+#endif
 		glMultMatrixf(matrix);
 	}
 	return 0;
@@ -5805,6 +6429,15 @@ int LuaOpenGL::PushMatrix(lua_State* L)
 
 	if (!GetLuaContextData(L)->glMatrixTracker.PushMatrix())
 		luaL_error(L, "Matrix stack overflow");
+#if defined(__APPLE__)
+	s_matrixStack2D.push_back(GetCurrent2DMatrix());
+	PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+	if (!s_recordingStack.empty()) {
+		CoreDListCmd cmd;
+		cmd.type = CoreDListCmd::CMD_PUSH_MATRIX;
+		LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+	}
+#endif
 	glPushMatrix();
 
 	return 0;
@@ -5826,6 +6459,16 @@ int LuaOpenGL::PopMatrix(lua_State* L)
 
 	if (!GetLuaContextData(L)->glMatrixTracker.PopMatrix())
 		luaL_error(L, "Matrix stack underflow");
+#if defined(__APPLE__)
+	if (s_matrixStack2D.size() > 1)
+		s_matrixStack2D.pop_back();
+	PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+	if (!s_recordingStack.empty()) {
+		CoreDListCmd cmd;
+		cmd.type = CoreDListCmd::CMD_POP_MATRIX;
+		LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+	}
+#endif
 	glPopMatrix();
 
 	return 0;
@@ -6345,10 +6988,51 @@ int LuaOpenGL::CreateList(lua_State* L)
 	}
 
 	// generate the list id
-	const GLuint list = glGenLists(1);
+	GLuint list = glGenLists(1);
 	if (list == 0) {
-		lua_pushnumber(L, 0);
+#if defined(__APPLE__)
+		// Fallback for OpenGL Core Profile where display lists are unsupported
+		list = LuaCoreDisplayLists::AllocListId();
+
+		SMatrixStateData matData;
+		CLuaDisplayLists& displayLists = CLuaHandle::GetActiveDisplayLists(L);
+		const unsigned int index = displayLists.NewDList(list, matData);
+
+		// Record synchronously into custom display list
+		s_recordingStack.push_back(list);
+		LuaCoreDisplayLists::StoreList(list, CoreDisplayList());
+
+		const bool origDrawingEnabled = IsDrawingEnabled(L);
+		SetDrawingEnabled(L, true);
+
+		// Isolate 2D matrix stack during display list recording
+		const size_t preListStackSize = s_matrixStack2D.size();
+		s_matrixStack2D.push_back(CMatrix44f::Identity());
+		PlatformShaderProfile::SetActive2DMatrix(CMatrix44f::Identity());
+
+		// Execute function immediately so all closures/upvalues evaluate in context
+		const int error = lua_pcall(L, (args - 1), 0, 0);
+
+		while (s_matrixStack2D.size() > preListStackSize) {
+			s_matrixStack2D.pop_back();
+		}
+		PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+
+		s_recordingStack.pop_back();
+		SetDrawingEnabled(L, origDrawingEnabled);
+
+		if (error != 0) {
+			LOG_L(L_WARNING, "gl.CreateList (emulated): error(%i) = %s",
+					error, lua_tostring(L, -1));
+			LuaCoreDisplayLists::DeleteList(list);
+			displayLists.FreeDList(index);
+			lua_pushnumber(L, 0);
+			return 1;
+		}
+
+		lua_pushnumber(L, index);
 		return 1;
+#endif
 	}
 
 	// save the current state
@@ -6392,8 +7076,65 @@ int LuaOpenGL::CallList(lua_State* L)
 	CondWarnDeprecatedGL(L, __func__);
 	const unsigned int listIndex = luaL_checkint(L, 1);
 	const CLuaDisplayLists& displayLists = CLuaHandle::GetActiveDisplayLists(L);
+
+#if defined(__APPLE__)
+	const CoreDisplayList* cdl = LuaCoreDisplayLists::ResolveList(displayLists, listIndex);
+	if (cdl != nullptr) {
+		if (!s_recordingStack.empty()) {
+			// Inlining nested display list commands during recording
+			auto* cur = LuaCoreDisplayLists::FindListMutable(s_recordingStack.back());
+			if (cur != nullptr) {
+				cur->commands.insert(cur->commands.end(),
+					cdl->commands.begin(), cdl->commands.end());
+			}
+			for (const auto& cmd : cdl->commands) {
+				switch (cmd.type) {
+					case CoreDListCmd::CMD_PUSH_MATRIX:
+						s_matrixStack2D.push_back(GetCurrent2DMatrix());
+						PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+						break;
+					case CoreDListCmd::CMD_POP_MATRIX:
+						if (s_matrixStack2D.size() > 1)
+							s_matrixStack2D.pop_back();
+						PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+						break;
+					case CoreDListCmd::CMD_TRANSLATE:
+						s_matrixStack2D.back().Translate(cmd.transform.x, cmd.transform.y, cmd.transform.z);
+						PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+						break;
+					case CoreDListCmd::CMD_SCALE:
+						s_matrixStack2D.back().Scale(cmd.transform.x, cmd.transform.y, cmd.transform.z);
+						PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+						break;
+					case CoreDListCmd::CMD_ROTATE: {
+						float3 axis(cmd.transform.x, cmd.transform.y, cmd.transform.z);
+						if (axis.SqLength() > 0.0f)
+							axis.Normalize();
+						else
+							axis = float3(0.0f, 0.0f, 1.0f);
+						s_matrixStack2D.back().Rotate(cmd.transform.angle * RECOIL_DEG_TO_RAD, axis);
+						PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+						break;
+					}
+					case CoreDListCmd::CMD_LOAD_IDENTITY:
+						s_matrixStack2D.back().LoadIdentity();
+						PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+						break;
+					default:
+						break;
+				}
+			}
+		} else {
+			glDisable(GL_DEPTH_TEST);
+			glDepthMask(GL_FALSE);
+			ExecuteCoreDisplayList(*cdl);
+		}
+		return 0;
+	}
+#endif
+
 	const unsigned int dlist = displayLists.GetDList(listIndex);
-	if (dlist) {
+	if (dlist && dlist < 0x80000000) {
 		SMatrixStateData matrixStateData = displayLists.GetMatrixState(listIndex);
 		int error = GetLuaContextData(L)->glMatrixTracker.ApplyMatrixState(matrixStateData);
 		if (error == 0) {
@@ -6417,10 +7158,18 @@ int LuaOpenGL::DeleteList(lua_State* L)
 		return 0;
 	}
 	const unsigned int listIndex = (unsigned int)luaL_checkint(L, 1);
+
 	CLuaDisplayLists& displayLists = CLuaHandle::GetActiveDisplayLists(L);
 	const unsigned int dlist = displayLists.GetDList(listIndex);
+
+#if defined(__APPLE__)
+	if (dlist >= 0x80000000) {
+		LuaCoreDisplayLists::DeleteList(dlist);
+	}
+#endif
+
 	displayLists.FreeDList(listIndex);
-	if (dlist != 0) {
+	if (dlist != 0 && dlist < 0x80000000) {
 		glDeleteLists(dlist, 1);
 	}
 	return 0;

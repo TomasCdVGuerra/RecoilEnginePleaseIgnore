@@ -511,6 +511,9 @@ namespace Shader {
 
 	extern NullShaderObject* nullShaderObject;
 	extern NullProgramObject* nullProgramObject;
+
+	bool ExtractGlslVersion(std::string* src, std::string* version);
+	std::string GetAppleCompatHeader(unsigned int type, const std::string& sourceStr, const std::string& defFlags);
 }
 
 #endif

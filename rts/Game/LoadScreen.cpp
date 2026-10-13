@@ -150,6 +150,7 @@ bool CLoadScreen::Init()
 		return true;
 
 	LOG("[LoadScreen::%s] single-threaded", __func__);
+	SetLoadMessage("Loading game...");
 	game->Load(mapFileName);
 	return false;
 }
@@ -296,6 +297,12 @@ bool CLoadScreen::Update()
 bool CLoadScreen::Draw()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+
+#if defined(__APPLE__)
+	if (globalRendering != nullptr)
+		globalRendering->BindCoreProfileDefaultVAO();
+#endif
+
 	// limit FPS via sleep to not lock a singlethreaded CPU from loading the game
 	if (mtLoading) {
 		const spring_time now = spring_gettime();
@@ -320,10 +327,23 @@ bool CLoadScreen::Draw()
 		luaIntro->DrawGenesis();
 		ClearScreen();
 		luaIntro->DrawLoadScreen();
+	} else {
+		ClearScreen();
 	}
 
-	if (!mtLoading)
+	if (font != nullptr && !currentLoadMessage.empty()) {
+		font->Begin();
+		font->SetTextColor(1.0f, 1.0f, 1.0f, 1.0f);
+		font->glFormat(0.05f, 0.05f, 1.0f, FONT_NORM | FONT_SCALE, "%s", currentLoadMessage.c_str());
+		font->End();
+	}
+
+	if (!mtLoading) {
 		globalRendering->SwapBuffers(true, false);
+		SDL_Event event;
+		while (SDL_PollEvent(&event)) {}
+		Watchdog::ClearTimer(WDT_LOAD);
+	}
 
 	return true;
 }
@@ -340,6 +360,7 @@ void CLoadScreen::SetLoadMessage(const std::string& text, bool replaceLast)
 	std::lock_guard<spring::recursive_mutex> lck(mutex);
 
 	loadMessages.emplace_back(text, replaceLast);
+	currentLoadMessage = text;
 
 	LOG("[LoadScreen::%s] text=\"%s\"", __func__, text.c_str());
 	LOG_CLEANUP();

@@ -12,6 +12,7 @@
 #include "VBO.h"
 
 #include "Rendering/GlobalRendering.h"
+#include "Rendering/GlobalRenderingInfo.h"
 #include "System/Config/ConfigHandler.h"
 #include "System/Log/ILog.h"
 #include "System/SpringMath.h"
@@ -36,6 +37,12 @@ bool VBO::IsSupported() const
  * Returns if the current gpu drivers support certain buffer type
  */
 bool VBO::IsSupported(GLenum target) {
+	if (globalRenderingInfo.glContextIsCore) {
+		if (target == GL_SHADER_STORAGE_BUFFER)
+			return GLAD_GL_ARB_shader_storage_buffer_object != 0;
+		return true;
+	}
+
 	static bool isRangeMappingSupported = GLAD_GL_ARB_map_buffer_range;
 	if (!isRangeMappingSupported) //TODO glBufferSubData() fallback ?
 		return false;

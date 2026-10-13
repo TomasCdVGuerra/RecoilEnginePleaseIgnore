@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "Rendering/GlobalRendering.h"
+#include "Rendering/GlobalRenderingInfo.h"
 #include "Rendering/ShadowHandler.h"
 #include "Rendering/Env/ISky.h"
 #include "Rendering/Env/SunLighting.h"
@@ -109,7 +110,11 @@ CR_REG_METADATA(UniformParamsBuffer, (
 
 bool UniformConstants::Supported()
 {
-	static bool supported = VBO::IsSupported(GL_UNIFORM_BUFFER) && GLAD_GL_ARB_shading_language_420pack; //UBO && UBO layout(binding=x)
+#if defined(__APPLE__)
+	static bool supported = VBO::IsSupported(GL_UNIFORM_BUFFER);
+#else
+	static bool supported = VBO::IsSupported(GL_UNIFORM_BUFFER) && (GLAD_GL_ARB_shading_language_420pack || globalRenderingInfo.glContextIsCore); //UBO && UBO layout(binding=x)
+#endif
 	return supported;
 }
 

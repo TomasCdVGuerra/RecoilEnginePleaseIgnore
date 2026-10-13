@@ -30,7 +30,7 @@ GLsizei FBO::maxSamples = -1;
  */
 bool FBO::IsSupported()
 {
-	return (GLAD_GL_EXT_framebuffer_object);
+	return (GLAD_GL_EXT_framebuffer_object || GLAD_GL_VERSION_3_0 || (glad_glBindFramebuffer != nullptr));
 }
 
 bool FBO::IsReady()

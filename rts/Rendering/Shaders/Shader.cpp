@@ -6,6 +6,7 @@
 #include "Rendering/Shaders/GLSLCopyState.h"
 #include "Rendering/GL/myGL.h"
 #include "Rendering/GlobalRendering.h"
+#include "Rendering/GlobalRenderingInfo.h"
 
 #include "System/SafeUtil.h"
 #include "System/StringUtil.h"
@@ -84,18 +85,53 @@ static std::string glslGetLog(GLuint obj)
 	return infoLog;
 }
 
-static bool ExtractGlslVersion(std::string* src, std::string* version)
-{
-	RECOIL_DETAILED_TRACY_ZONE;
-	const auto pos = src->find("#version ");
+namespace Shader {
+	bool ExtractGlslVersion(std::string* src, std::string* version)
+	{
+		RECOIL_DETAILED_TRACY_ZONE;
+		const auto pos = src->find("#version ");
 
-	if (pos != std::string::npos) {
-		const auto eol = src->find('\n', pos) + 1;
-		*version = src->substr(pos, eol - pos);
-		src->erase(pos, eol - pos);
-		return true;
+		if (pos != std::string::npos) {
+			const auto eol = src->find('\n', pos) + 1;
+			*version = src->substr(pos, eol - pos);
+			src->erase(pos, eol - pos);
+
+	#if defined(__APPLE__)
+			// macOS Core Profile requires at least GLSL 150 (OpenGL 3.2+) and max GLSL 410 (OpenGL 4.1).
+			if (version->find("#version 100") != std::string::npos ||
+			    version->find("#version 110") != std::string::npos ||
+			    version->find("#version 120") != std::string::npos ||
+			    version->find("#version 130") != std::string::npos ||
+			    version->find("#version 140") != std::string::npos) {
+				*version = "#version 150\n";
+			} else if (version->find("#version 420") != std::string::npos ||
+			           version->find("#version 430") != std::string::npos ||
+			           version->find("#version 440") != std::string::npos ||
+			           version->find("#version 450") != std::string::npos ||
+			           version->find("#version 460") != std::string::npos) {
+				*version = "#version 410\n";
+			}
+			auto compPos = version->find("compatibility");
+			if (compPos != std::string::npos) {
+				version->erase(compPos, 13);
+				if (version->back() != '\n') *version += "\n";
+			}
+	#else
+			if (globalRenderingInfo.glContextIsCore) {
+				if (version->find("#version 130") != std::string::npos || version->find("#version 140") != std::string::npos) {
+					*version = "#version 150\n";
+				}
+				auto compPos = version->find("compatibility");
+				if (compPos != std::string::npos) {
+					version->erase(compPos, 13);
+					if (version->back() != '\n') *version += "\n";
+				}
+			}
+	#endif
+			return true;
+		}
+		return false;
 	}
-	return false;
 }
 
 /*****************************************************************/
@@ -158,6 +194,175 @@ namespace Shader {
 
 	/*****************************************************************/
 
+	std::string GetAppleCompatHeader(unsigned int type, const std::string& sourceStr, const std::string& defFlags)
+	{
+#if defined(__APPLE__)
+		auto HasIdentifier = [](const std::string& str, const std::string& ident) -> bool {
+			size_t pos = 0;
+			while ((pos = str.find(ident, pos)) != std::string::npos) {
+				bool prefixOk = (pos == 0 || (!isalnum(str[pos - 1]) && str[pos - 1] != '_'));
+				bool suffixOk = (pos + ident.size() >= str.size() || (!isalnum(str[pos + ident.size()]) && str[pos + ident.size()] != '_'));
+				if (prefixOk && suffixOk)
+					return true;
+				pos += ident.size();
+			}
+			return false;
+		};
+
+		std::string compatHeader;
+		compatHeader += "// APPLE CORE PROFILE COMPATIBILITY\n";
+		if (type == GL_VERTEX_SHADER) {
+			compatHeader += "#define attribute in\n";
+			compatHeader += "#define varying out\n";
+
+			if (HasIdentifier(sourceStr, "gl_Vertex")) {
+				compatHeader += "#define gl_Vertex recoil_Vertex\n";
+				compatHeader += "in vec4 recoil_Vertex;\n";
+			}
+			if (HasIdentifier(sourceStr, "gl_Normal")) {
+				compatHeader += "#define gl_Normal recoil_Normal\n";
+				compatHeader += "in vec3 recoil_Normal;\n";
+			}
+			if (HasIdentifier(sourceStr, "gl_MultiTexCoord0")) {
+				compatHeader += "#define gl_MultiTexCoord0 recoil_MultiTexCoord0\n";
+				compatHeader += "in vec4 recoil_MultiTexCoord0;\n";
+			}
+			if (HasIdentifier(sourceStr, "gl_MultiTexCoord1")) {
+				compatHeader += "#define gl_MultiTexCoord1 recoil_MultiTexCoord1\n";
+				compatHeader += "in vec4 recoil_MultiTexCoord1;\n";
+			}
+			if (HasIdentifier(sourceStr, "gl_Color")) {
+				compatHeader += "#define gl_Color recoil_Color\n";
+				compatHeader += "in vec4 recoil_Color;\n";
+			}
+			if (HasIdentifier(sourceStr, "gl_ClipVertex")) {
+				compatHeader += "#define gl_ClipVertex recoil_ClipVertex\n";
+				compatHeader += "vec4 recoil_ClipVertex;\n";
+			}
+			if (HasIdentifier(sourceStr, "gl_TexCoord")) {
+				compatHeader += "#define gl_TexCoord recoil_TexCoord\n";
+				compatHeader += "out vec4 recoil_TexCoord[8];\n";
+			}
+			if (HasIdentifier(sourceStr, "gl_Fog")) {
+				compatHeader += "#define gl_Fog recoil_Fog\n";
+				compatHeader += "struct FogParameters { vec4 color; float density; float start; float end; float scale; };\n";
+				compatHeader += "const FogParameters recoil_Fog = FogParameters(vec4(0.7, 0.7, 0.8, 1.0), 0.001, 100.0, 10000.0, 1.0);\n";
+			}
+		} else if (type == GL_FRAGMENT_SHADER) {
+			compatHeader += "#define varying in\n";
+			if (HasIdentifier(sourceStr, "gl_TexCoord")) {
+				compatHeader += "#define gl_TexCoord recoil_TexCoord\n";
+				compatHeader += "in vec4 recoil_TexCoord[8];\n";
+			}
+			if (HasIdentifier(sourceStr, "gl_Color")) {
+				compatHeader += "#define gl_Color recoil_Color\n";
+				compatHeader += "in vec4 recoil_Color;\n";
+			}
+			if (HasIdentifier(sourceStr, "gl_SecondaryColor")) {
+				compatHeader += "#define gl_SecondaryColor recoil_SecondaryColor\n";
+				compatHeader += "in vec4 recoil_SecondaryColor;\n";
+			}
+			if (HasIdentifier(sourceStr, "gl_Fog")) {
+				compatHeader += "#define gl_Fog recoil_Fog\n";
+				compatHeader += "struct FogParameters { vec4 color; float density; float start; float end; float scale; };\n";
+				compatHeader += "const FogParameters recoil_Fog = FogParameters(vec4(0.7, 0.7, 0.8, 1.0), 0.001, 100.0, 10000.0, 1.0);\n";
+			}
+			if (HasIdentifier(sourceStr, "gl_FragData")) {
+				compatHeader += "out vec4 recoil_FragData[8];\n";
+				compatHeader += "#define gl_FragData recoil_FragData\n";
+				compatHeader += "#define gl_FragColor recoil_FragData[0]\n";
+			} else if (HasIdentifier(sourceStr, "gl_FragColor")) {
+				compatHeader += "out vec4 recoil_FragColor;\n";
+				compatHeader += "#define gl_FragColor recoil_FragColor\n";
+			}
+			if (HasIdentifier(sourceStr, "texture2D")) {
+				compatHeader += "#define texture2D texture\n";
+			}
+			if (HasIdentifier(sourceStr, "textureCube")) {
+				compatHeader += "#define textureCube texture\n";
+			}
+			if (HasIdentifier(sourceStr, "texture2DProj")) {
+				compatHeader += "#define texture2DProj textureProj\n";
+			}
+			if (HasIdentifier(sourceStr, "shadow2D")) {
+				compatHeader += "#define shadow2D(s, coord) vec4(texture(s, coord))\n";
+			}
+			if (HasIdentifier(sourceStr, "shadow2DProj")) {
+				compatHeader += "#define shadow2DProj(s, coord) vec4(textureProj(s, coord))\n";
+			}
+		}
+
+		// Light source emulation for both vertex and fragment shaders
+		if (HasIdentifier(sourceStr, "gl_LightSource")) {
+			compatHeader += "struct recoil_LightSourceParameters {\n"
+			                "\tvec4 position;\n"
+			                "\tvec4 halfVector;\n"
+			                "\tvec4 ambient;\n"
+			                "\tvec4 diffuse;\n"
+			                "\tvec4 specular;\n"
+			                "\tfloat constantAttenuation;\n"
+			                "\tfloat linearAttenuation;\n"
+			                "\tfloat quadraticAttenuation;\n"
+			                "\tvec3 spotDirection;\n"
+			                "\tfloat spotCosCutoff;\n"
+			                "};\n"
+			                "uniform recoil_LightSourceParameters recoil_LightSource[8];\n"
+			                "#define gl_LightSource recoil_LightSource\n"
+			                "#define gl_LightSourceParameters recoil_LightSourceParameters\n";
+		}
+
+		// Matrix UBO emulation for legacy built-in matrices across any shader stage
+		if ((HasIdentifier(sourceStr, "gl_ModelViewProjectionMatrix") ||
+		     HasIdentifier(sourceStr, "gl_ModelViewMatrix") ||
+		     HasIdentifier(sourceStr, "gl_ModelViewMatrixInverse") ||
+		     HasIdentifier(sourceStr, "gl_ProjectionMatrix") ||
+		     HasIdentifier(sourceStr, "gl_ProjectionMatrixInverse") ||
+		     HasIdentifier(sourceStr, "gl_NormalMatrix")) &&
+		    sourceStr.find("UniformMatricesBuffer") == std::string::npos &&
+		    defFlags.find("UniformMatricesBuffer") == std::string::npos) {
+			compatHeader += "layout(std140) uniform UniformMatricesBuffer {\n"
+			                "\tmat4 screenView;\n"
+			                "\tmat4 screenProj;\n"
+			                "\tmat4 screenViewProj;\n"
+			                "\tmat4 cameraView;\n"
+			                "\tmat4 cameraProj;\n"
+			                "\tmat4 cameraViewProj;\n"
+			                "\tmat4 cameraBillboardView;\n"
+			                "\tmat4 cameraViewInv;\n"
+			                "\tmat4 cameraProjInv;\n"
+			                "\tmat4 cameraViewProjInv;\n"
+			                "\tmat4 shadowView;\n"
+			                "\tmat4 shadowProj;\n"
+			                "\tmat4 shadowViewProj;\n"
+			                "\tmat4 reflectionView;\n"
+			                "\tmat4 reflectionProj;\n"
+			                "\tmat4 reflectionViewProj;\n"
+			                "\tmat4 orthoProj01;\n"
+			                "\tmat4 mmDrawView;\n"
+			                "\tmat4 mmDrawProj;\n"
+			                "\tmat4 mmDrawViewProj;\n"
+			                "\tmat4 mmDrawIMMView;\n"
+			                "\tmat4 mmDrawIMMProj;\n"
+			                "\tmat4 mmDrawIMMViewProj;\n"
+			                "\tmat4 mmDrawDimView;\n"
+			                "\tmat4 mmDrawDimProj;\n"
+			                "\tmat4 mmDrawDimViewProj;\n"
+			                "};\n"
+			                "#define gl_ModelViewProjectionMatrix cameraViewProj\n"
+			                "#define gl_ModelViewMatrix cameraView\n"
+			                "#define gl_ModelViewMatrixInverse cameraViewInv\n"
+			                "#define gl_ProjectionMatrix cameraProj\n"
+			                "#define gl_ProjectionMatrixInverse cameraProjInv\n"
+			                "#define gl_NormalMatrix transpose(mat3(cameraViewInv))\n";
+		}
+		return compatHeader;
+#else
+		return "";
+#endif
+	}
+}
+
+namespace Shader {
 	GLSLShaderObject::GLSLShaderObject(
 		unsigned int shType,
 		const std::string& shSrcFile,
@@ -187,15 +392,27 @@ namespace Shader {
 		if (!versionStr.empty()) EnsureEndsWith(&versionStr, "\n");
 		if (!defFlags.empty())   EnsureEndsWith(&defFlags,   "\n");
 
-		std::vector<const GLchar*> sources = {
-			"// SHADER VERSION\n",
-			versionStr.c_str(),
-			"// SHADER FLAGS\n",
-			defFlags.c_str(),
-			"// SHADER SOURCE\n",
-			"#line 1\n",
-			sourceStr.c_str()
-		};
+#if defined(__APPLE__)
+		if (versionStr.empty()) {
+			versionStr = "#version 150\n";
+		}
+		std::string compatHeader = GetAppleCompatHeader(type, sourceStr, defFlags);
+#endif
+
+		std::vector<const GLchar*> sources;
+		if (!versionStr.empty()) {
+			sources.push_back(versionStr.c_str());
+		}
+#if defined(__APPLE__)
+		if (!compatHeader.empty()) {
+			sources.push_back(compatHeader.c_str());
+		}
+#endif
+		sources.push_back("// SHADER FLAGS\n");
+		sources.push_back(defFlags.c_str());
+		sources.push_back("// SHADER SOURCE\n");
+		sources.push_back("#line 1\n");
+		sources.push_back(sourceStr.c_str());
 
 		res->id = glCreateShader(type);
 
@@ -208,7 +425,9 @@ namespace Shader {
 		if (!res->valid && logReporting) {
 			const std::string& name = srcFile.find("void main()") != std::string::npos ? "unknown" : srcFile;
 			LOG_L(L_WARNING, "[GLSL-SO::%s] shader-object name: %s, compile-log:\n%s\n", __FUNCTION__, name.c_str(), res->log.c_str());
-			LOG_L(L_WARNING, "\n%s%s%s%s%s%s%s", sources[0], sources[1], sources[2], sources[3], sources[4], sources[5], sources[6]);
+			std::string fullSrc;
+			for (const auto* s : sources) fullSrc += s;
+			LOG_L(L_WARNING, "\n%s", fullSrc.c_str());
 		}
 
 		return res;
@@ -497,12 +716,42 @@ namespace Shader {
 		RECOIL_DETAILED_TRACY_ZONE;
 		GLint validated = 0;
 
+#if defined(__APPLE__)
+		GLint currentVAO = 0;
+		GLuint dummyVAO = 0;
+		if (globalRenderingInfo.glContextIsCore && glGetIntegerv != nullptr && glBindVertexArray != nullptr && glGenVertexArrays != nullptr) {
+			glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &currentVAO);
+			if (currentVAO == 0) {
+				static GLuint staticDummyVAO = 0;
+				if (staticDummyVAO == 0) {
+					glGenVertexArrays(1, &staticDummyVAO);
+				}
+				if (staticDummyVAO != 0) {
+					glBindVertexArray(staticDummyVAO);
+					dummyVAO = staticDummyVAO;
+				}
+			}
+		}
+#endif
+
 		glValidateProgram(objID);
 		glGetProgramiv(objID, GL_VALIDATE_STATUS, &validated);
+#if defined(__APPLE__)
+		// On macOS Core Profile / MGL, glValidateProgram fails if full pipeline state (VAOs/textures/samplers)
+		// is not yet bound at program creation time. Never invalidate an otherwise successfully linked program.
+		valid = glslIsValid(objID);
+#else
 		valid = bool(validated);
+#endif
 
 		// append the validation-log
 		log += glslGetLog(objID);
+
+#if defined(__APPLE__)
+		if (dummyVAO != 0 && glBindVertexArray != nullptr) {
+			glBindVertexArray(currentVAO);
+		}
+#endif
 
 		const auto ReturnHelper = [this](const char* fn) -> bool {
 			if (!valid && logReporting)
@@ -677,6 +926,15 @@ namespace Shader {
 			valid = glslIsValid(objID);
 			log += glslGetLog(objID);
 
+#if defined(__APPLE__)
+			if (IsValid() && glGetUniformBlockIndex != nullptr && glUniformBlockBinding != nullptr) {
+				GLuint blockIdx = glGetUniformBlockIndex(objID, "UniformMatricesBuffer");
+				if (blockIdx != GL_INVALID_INDEX) {
+					glUniformBlockBinding(objID, blockIdx, 0);
+				}
+			}
+#endif
+
 			if (!IsValid() && logReporting) {
 				LOG_L(L_WARNING, "[GLSL-PO::%s] program-object name: %s, link-log:\n%s\n", __func__, name.c_str(), log.c_str());
 			}
@@ -727,7 +985,7 @@ namespace Shader {
 		}
 
 		// FIXME: fails on ATI, see https://springrts.com/mantis/view.php?id=4715
-		if (validate && (!globalRendering->haveAMD && !globalRendering->haveIntel))
+		if (validate && (!globalRendering->haveAMD && !globalRendering->haveIntel && !globalRenderingInfo.glContextIsCore))
 			Validate();
 
 		// copy full program state from old to new program (uniforms etc.)

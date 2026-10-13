@@ -733,7 +733,7 @@ float3 CCamera::GetMoveVectorFromState(bool fromKeyState) const
 		return v;
 	}
 
-	const int windowW = globalRendering->winSizeX;
+	const int windowW = globalRendering->viewSizeX;
 	int mouseY = mouse->lasty;
 	int viewH;
 

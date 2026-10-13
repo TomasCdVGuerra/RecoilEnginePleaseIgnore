@@ -48,6 +48,7 @@ private:
 	ILoadSaveHandler* saveFile;
 
 	std::vector< std::pair<std::string, bool> > loadMessages;
+	std::string currentLoadMessage;
 
 	std::string mapFileName;
 	std::string modFileName;

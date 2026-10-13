@@ -2,13 +2,14 @@
 
 #include "VAO.h"
 #include "Rendering/GL/myGL.h"
+#include "Rendering/GlobalRendering.h"
 #include "System/Misc/TracyDefs.h"
 
 
 bool VAO::IsSupported()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-	static bool supported = GLAD_GL_ARB_vertex_array_object;
+	static bool supported = GLAD_GL_ARB_vertex_array_object || (glGenVertexArrays != nullptr && glBindVertexArray != nullptr);
 	return supported;
 }
 
@@ -39,5 +40,11 @@ void VAO::Bind() const
 void VAO::Unbind() const
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+#if defined(__APPLE__)
+	if (globalRendering != nullptr) {
+		globalRendering->BindCoreProfileDefaultVAO();
+		return;
+	}
+#endif
 	glBindVertexArray(0);
 }

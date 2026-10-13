@@ -12,6 +12,8 @@
 #include "Rendering/Shaders/Shader.h"
 #include "Rendering/Shaders/ShaderHandler.h"
 #include "Rendering/GlobalRenderingInfo.h"
+#include "Rendering/GlobalRendering.h"
+#include "Game/Camera.h"
 
 #include <fmt/format.h>
 #include <fmt/printf.h>
@@ -30,6 +32,10 @@ class TypedRenderBuffer;
 
 namespace PlatformShaderProfile
 {
+	inline CMatrix44f s_active2DMatrix = CMatrix44f::Identity();
+	inline void SetActive2DMatrix(const CMatrix44f& m) { s_active2DMatrix = m; }
+	inline const CMatrix44f& GetActive2DMatrix() { return s_active2DMatrix; }
+
 	inline bool RequiresCoreShaderHeader()
 	{
 #if defined(__APPLE__)
@@ -39,34 +45,74 @@ namespace PlatformShaderProfile
 #endif
 	}
 
-	inline void UploadCoreMvpMatrix(Shader::IProgramObject *program)
+	inline void UploadCoreMvpMatrix(Shader::IProgramObject *program, bool is2D = true)
 	{
 		if (program == nullptr)
 			return;
 
-		GLfloat modelView[16] = {0.0f};
-		GLfloat projection[16] = {0.0f};
-		GLfloat mvp[16] = {0.0f};
+		if (program->GetName() == "[GL-Font]")
+			is2D = true;
 
-		glGetFloatv(GL_MODELVIEW_MATRIX, modelView);
-		glGetFloatv(GL_PROJECTION_MATRIX, projection);
-
-		// mvp = projection * modelView (column-major)
-		for (int row = 0; row < 4; ++row)
+		CMatrix44f mvp;
+		if (is2D || CCamera::GetActive() == nullptr)
 		{
-			for (int col = 0; col < 4; ++col)
-			{
-				float sum = 0.0f;
-				for (int k = 0; k < 4; ++k)
-				{
-					sum += projection[row + k * 4] * modelView[k + col * 4];
-				}
-				mvp[row + col * 4] = sum;
-			}
+			if (globalRendering != nullptr)
+				mvp = globalRendering->screenProjMatrix * globalRendering->screenViewMatrix * s_active2DMatrix;
+		}
+		else
+		{
+			mvp = CCamera::GetActive()->GetViewProjectionMatrix();
 		}
 
-		program->SetUniformMatrix4x4("u_mvpMatrix", false, mvp);
+		program->SetUniformMatrix4x4("u_mvpMatrix", false, &mvp.m[0]);
 	}
+
+	inline GLuint GetOrCreateDummyVAO()
+	{
+		static GLuint dummyVAO = 0;
+#ifndef HEADLESS
+		if (dummyVAO == 0 && RequiresCoreShaderHeader() && glGenVertexArrays != nullptr)
+		{
+			glGenVertexArrays(1, &dummyVAO);
+		}
+#endif
+		return dummyVAO;
+	}
+
+	struct ScopedVAOBinding
+	{
+		GLint prevVAO = 0;
+		bool rebound = false;
+
+		ScopedVAOBinding()
+		{
+#ifndef HEADLESS
+			if (RequiresCoreShaderHeader() && glGetIntegerv != nullptr && glBindVertexArray != nullptr)
+			{
+				glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVAO);
+				if (prevVAO == 0)
+				{
+					GLuint dummy = GetOrCreateDummyVAO();
+					if (dummy != 0)
+					{
+						glBindVertexArray(dummy);
+						rebound = true;
+					}
+				}
+			}
+#endif
+		}
+
+		~ScopedVAOBinding()
+		{
+#ifndef HEADLESS
+			if (rebound && glBindVertexArray != nullptr)
+			{
+				glBindVertexArray(prevVAO);
+			}
+#endif
+		}
+	};
 }
 
 class RenderBuffer
@@ -211,11 +257,14 @@ public:
 		shader->Enable();
 		if (coreHeader)
 		{
-			PlatformShaderProfile::UploadCoreMvpMatrix(shader);
+			PlatformShaderProfile::UploadCoreMvpMatrix(shader, (T::attributeDefs[0].count == 2));
 		}
 		shader->Disable();
 
-		shader->Validate();
+		{
+			PlatformShaderProfile::ScopedVAOBinding vaoGuard;
+			shader->Validate();
+		}
 #ifndef HEADLESS
 		assert(shader->IsValid());
 #endif
@@ -647,6 +696,22 @@ public:
 	void AddQuadTriangles(VertType &&tl, VertType &&tr, VertType &&br, VertType &&bl) { AddQuadTrianglesImpl(tl, tr, br, bl); }
 	void AddQuadTriangles(const VertType &tl, const VertType &tr, const VertType &br, const VertType &bl) { AddQuadTrianglesImpl(std::move(tl), std::move(tr), std::move(br), std::move(bl)); }
 
+	void AddTriangle(const VertType &v0, const VertType &v1, const VertType &v2)
+	{
+		if (readOnly)
+			return;
+
+		const IndcType baseIndex = static_cast<IndcType>(verts.size());
+
+		verts.emplace_back(v0);
+		verts.emplace_back(v1);
+		verts.emplace_back(v2);
+
+		indcs.emplace_back(baseIndex + 0);
+		indcs.emplace_back(baseIndex + 1);
+		indcs.emplace_back(baseIndex + 2);
+	}
+
 	// render with DrawElements(GL_LINES)
 	void AddQuadLines(const std::vector<VertType> &vs)
 	{
@@ -987,7 +1052,7 @@ inline void TypedRenderBuffer<T>::DrawArrays(uint32_t mode, bool rewind)
 
 	if (PlatformShaderProfile::RequiresCoreShaderHeader())
 	{
-		PlatformShaderProfile::UploadCoreMvpMatrix(shaderHandler->GetCurrentlyBoundProgram());
+		PlatformShaderProfile::UploadCoreMvpMatrix(shaderHandler->GetCurrentlyBoundProgram(), (T::attributeDefs[0].count == 2));
 	}
 
 	UploadVBO();
@@ -1015,7 +1080,7 @@ inline void TypedRenderBuffer<T>::DrawElements(uint32_t mode, bool rewind)
 
 	if (PlatformShaderProfile::RequiresCoreShaderHeader())
 	{
-		PlatformShaderProfile::UploadCoreMvpMatrix(shaderHandler->GetCurrentlyBoundProgram());
+		PlatformShaderProfile::UploadCoreMvpMatrix(shaderHandler->GetCurrentlyBoundProgram(), (T::attributeDefs[0].count == 2));
 	}
 
 	UploadVBO();
@@ -1033,7 +1098,17 @@ inline void TypedRenderBuffer<T>::DrawElements(uint32_t mode, bool rewind)
 	assert(vao.GetIdRaw() > 0);
 #endif
 	vao.Bind();
-	glDrawElements(mode, static_cast<GLsizei>(indcsCount), GL_UNSIGNED_INT, BUFFER_OFFSET(uint32_t, ebo->BufferElemOffset() + eboStartIndex));
+#ifndef HEADLESS
+	const GLint baseVertex = static_cast<GLint>(vbo->BufferElemOffset());
+	if (baseVertex != 0 && glDrawElementsBaseVertex != nullptr)
+	{
+		glDrawElementsBaseVertex(mode, static_cast<GLsizei>(indcsCount), GL_UNSIGNED_INT, BUFFER_OFFSET(uint32_t, ebo->BufferElemOffset() + eboStartIndex), baseVertex);
+	}
+	else
+	{
+		glDrawElements(mode, static_cast<GLsizei>(indcsCount), GL_UNSIGNED_INT, BUFFER_OFFSET(uint32_t, ebo->BufferElemOffset() + eboStartIndex));
+	}
+#endif
 	vao.Unbind();
 #undef BUFFER_OFFSET
 
@@ -1066,10 +1141,20 @@ inline void TypedRenderBuffer<T>::DrawElementsRange(uint32_t mode, size_t eboRan
 #endif
 	if (PlatformShaderProfile::RequiresCoreShaderHeader())
 	{
-		PlatformShaderProfile::UploadCoreMvpMatrix(shaderHandler->GetCurrentlyBoundProgram());
+		PlatformShaderProfile::UploadCoreMvpMatrix(shaderHandler->GetCurrentlyBoundProgram(), (T::attributeDefs[0].count == 2));
 	}
 	vao.Bind();
-	glDrawElements(mode, static_cast<GLsizei>(eboRangeCount), GL_UNSIGNED_INT, reinterpret_cast<void*>(sizeof(uint32_t) * (ebo->BufferElemOffset() + eboRangeStart)));
+#ifndef HEADLESS
+	const GLint baseVertex = static_cast<GLint>(vbo->BufferElemOffset());
+	if (baseVertex != 0 && glDrawElementsBaseVertex != nullptr)
+	{
+		glDrawElementsBaseVertex(mode, static_cast<GLsizei>(eboRangeCount), GL_UNSIGNED_INT, reinterpret_cast<void*>(sizeof(uint32_t) * (ebo->BufferElemOffset() + eboRangeStart)), baseVertex);
+	}
+	else
+	{
+		glDrawElements(mode, static_cast<GLsizei>(eboRangeCount), GL_UNSIGNED_INT, reinterpret_cast<void*>(sizeof(uint32_t) * (ebo->BufferElemOffset() + eboRangeStart)));
+	}
+#endif
 	vao.Unbind();
 
 	numSubmits[1] += 1;

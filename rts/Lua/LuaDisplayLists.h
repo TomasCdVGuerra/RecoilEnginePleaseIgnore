@@ -9,19 +9,24 @@
 
 class CLuaDisplayLists {
 	public:
+		using DeleteListCallback = void (*)(unsigned int id);
+		static void SetDeleteListCallback(DeleteListCallback cb) { s_deleteListCallback = cb; }
+		static DeleteListCallback GetDeleteListCallback() { return s_deleteListCallback; }
+
 		CLuaDisplayLists() { Clear(); }
 		~CLuaDisplayLists() {
-			// free the display lists
-			// NOTE:
-			//   it is not an error to delete a list with id=0, but we might
-			//   be called from ~LuaParser which can run in multiple threads
-			//   and the null-list is always present (even after Clear())
-			for (size_t i = 1; i < active.size(); i++) {
-				glDeleteLists(active[i].id, 1);
-			}
+			Clear();
 		}
 
 		void Clear() {
+			for (size_t i = 1; i < active.size(); i++) {
+				if (active[i].id != 0) {
+					if (s_deleteListCallback != nullptr)
+						s_deleteListCallback(active[i].id);
+					if (active[i].id < 0x80000000)
+						glDeleteLists(active[i].id, 1);
+				}
+			}
 			unused.clear();
 			active.clear();
 			active.push_back(DLdata(0));
@@ -63,6 +68,8 @@ class CLuaDisplayLists {
 		void FreeDList(unsigned int index)
 		{
 			if ((index < active.size()) && (active[index].id != 0)) {
+				if (s_deleteListCallback != nullptr)
+					s_deleteListCallback(active[index].id);
 				active[index] = DLdata(0);
 				unused.push_back(index);
 			}
@@ -77,6 +84,7 @@ class CLuaDisplayLists {
 		};
 		std::vector<DLdata> active;
 		std::vector<unsigned int> unused; // references slots in active
+		inline static DeleteListCallback s_deleteListCallback = nullptr;
 };
 
 

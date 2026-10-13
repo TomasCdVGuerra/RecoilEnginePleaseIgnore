@@ -20,6 +20,7 @@
 #include "Rendering/Models/ModelsMemStorage.h"
 #include "Rendering/Models/ModelsMemStorageDefs.h"
 #include "Rendering/UniformConstants.h"
+#include "Rendering/Shaders/Shader.h"
 
 #include <string>
 #include <vector>
@@ -425,12 +426,70 @@ namespace {
 			return 0;
 		}
 
-		std::vector<const GLchar*> text(defs.size() + sources.size());
+		std::string versionStr;
+		std::vector<std::string> cleanSources = sources;
+		std::vector<std::string> cleanDefs = defs;
+		for (auto& s : cleanSources) {
+			if (Shader::ExtractGlslVersion(&s, &versionStr))
+				break;
+		}
+		if (versionStr.empty()) {
+			for (auto& d : cleanDefs) {
+				if (Shader::ExtractGlslVersion(&d, &versionStr))
+					break;
+			}
+		}
+		if (!versionStr.empty() && versionStr.back() != '\n') {
+			versionStr += "\n";
+		}
 
-		for (uint32_t i = 0; i < defs.size(); i++)
-			text[i] = defs[i].c_str();
-		for (uint32_t i = 0; i < sources.size(); i++)
-			text[defs.size() + i] = sources[i].c_str();
+#if defined(__APPLE__)
+		if (versionStr.empty()) {
+			versionStr = "#version 150\n";
+		}
+		auto StripExtension = [](std::string& str, const std::string& ext) {
+			size_t pos = 0;
+			while ((pos = str.find(ext, pos)) != std::string::npos) {
+				size_t lineStart = str.rfind('\n', pos);
+				lineStart = (lineStart == std::string::npos) ? 0 : lineStart + 1;
+				size_t lineEnd = str.find('\n', pos);
+				if (lineEnd == std::string::npos)
+					lineEnd = str.size();
+				str.replace(lineStart, lineEnd - lineStart, "// " + str.substr(lineStart, lineEnd - lineStart));
+				pos = lineEnd;
+			}
+		};
+		for (auto& s : cleanSources) {
+			StripExtension(s, "GL_ARB_uniform_buffer_object");
+			StripExtension(s, "GL_ARB_shader_storage_buffer_object");
+			StripExtension(s, "GL_ARB_shading_language_420pack");
+		}
+		for (auto& d : cleanDefs) {
+			StripExtension(d, "GL_ARB_uniform_buffer_object");
+			StripExtension(d, "GL_ARB_shader_storage_buffer_object");
+			StripExtension(d, "GL_ARB_shading_language_420pack");
+		}
+
+		std::string combinedSrc;
+		for (const auto& s : cleanSources)
+			combinedSrc += s + "\n";
+		std::string combinedDefs;
+		for (const auto& d : cleanDefs)
+			combinedDefs += d + "\n";
+		std::string compatHeader = Shader::GetAppleCompatHeader(type, combinedSrc, combinedDefs);
+#endif
+
+		std::vector<const GLchar*> text;
+		if (!versionStr.empty())
+			text.push_back(versionStr.c_str());
+#if defined(__APPLE__)
+		if (!compatHeader.empty())
+			text.push_back(compatHeader.c_str());
+#endif
+		for (uint32_t i = 0; i < cleanDefs.size(); i++)
+			text.push_back(cleanDefs[i].c_str());
+		for (uint32_t i = 0; i < cleanSources.size(); i++)
+			text.push_back(cleanSources[i].c_str());
 
 		glShaderSource(obj, text.size(), &text[0], nullptr);
 		glCompileShader(obj);
@@ -674,7 +733,22 @@ int LuaShaders::CreateShader(lua_State* L)
 	CLuaHandle::GetActiveShaders(L).errorLog.clear();
 
 	bool success;
+#if defined(__APPLE__)
+	std::vector<std::string> effectiveVertSrcs = vertSrcs;
+	if (effectiveVertSrcs.empty() && !fragSrcs.empty()) {
+		// Core Profile requires a vertex shader to link a graphical program.
+		effectiveVertSrcs.push_back(
+			"#version 150\n"
+			"void main() {\n"
+			"\tgl_TexCoord[0] = gl_MultiTexCoord0;\n"
+			"\tgl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;\n"
+			"}\n"
+		);
+	}
+	const GLuint vertObj = CompileObject(L, shdrDefs, effectiveVertSrcs, GL_VERTEX_SHADER, success);
+#else
 	const GLuint vertObj = CompileObject(L, shdrDefs, vertSrcs, GL_VERTEX_SHADER, success);
+#endif
 
 	if (!success)
 		return 0;
@@ -773,7 +847,11 @@ int LuaShaders::CreateShader(lua_State* L)
 
 	LuaShaders& shaders = CLuaHandle::GetActiveShaders(L);
 
+#if defined(__APPLE__)
+	if (linkStatus != GL_TRUE) {
+#else
 	if (linkStatus != GL_TRUE || validStatus != GL_TRUE) {
+#endif
 		GLchar log[4096];
 		GLsizei logSize = sizeof(log);
 		glGetProgramInfoLog(prog, logSize, &logSize, log);
@@ -782,6 +860,15 @@ int LuaShaders::CreateShader(lua_State* L)
 		DeleteProgram(p);
 		return 0;
 	}
+
+#if defined(__APPLE__)
+	if (glGetUniformBlockIndex != nullptr && glUniformBlockBinding != nullptr) {
+		GLuint blockIdx = glGetUniformBlockIndex(prog, "UniformMatricesBuffer");
+		if (blockIdx != GL_INVALID_INDEX) {
+			glUniformBlockBinding(prog, blockIdx, 0);
+		}
+	}
+#endif
 
 	// note: index, not raw ID
 	lua_pushnumber(L, shaders.AddProgram(p));
@@ -1358,7 +1445,7 @@ int LuaShaders::UniformSubroutine(lua_State* L)
  */
 int LuaShaders::GetEngineUniformBufferDef(lua_State* L)
 {
-	if (!globalRendering->haveGL4)
+	if (!globalRendering->haveGL4 && !UniformConstants::Supported())
 		return 0;
 
 	const int idx = luaL_checkint(L, 1);
@@ -1380,7 +1467,7 @@ int LuaShaders::GetEngineUniformBufferDef(lua_State* L)
  */
 int LuaShaders::GetEngineModelUniformDataDef(lua_State* L)
 {
-	if (!globalRendering->haveGL4)
+	if (!globalRendering->haveGL4 && !UniformConstants::Supported())
 		return 0;
 
 	lua_pushstring(L, ModelUniformData::GetGLSLDefinition().c_str());

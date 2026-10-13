@@ -389,6 +389,12 @@ CGlobalRendering::~CGlobalRendering()
 	if (glContext)
 	{
 		glDeleteQueries(glTimerQueries.size(), glTimerQueries.data());
+#if defined(__APPLE__)
+		if (coreProfileDefaultVAO != 0 && glDeleteVertexArrays != nullptr) {
+			glDeleteVertexArrays(1, &coreProfileDefaultVAO);
+			coreProfileDefaultVAO = 0;
+		}
+#endif
 	}
 
 	DestroyWindowAndContext();
@@ -619,6 +625,33 @@ bool CGlobalRendering::CreateWindowAndContext(const char *title)
 	gladLoadGL();
 	GLX::Load(sdlWindow);
 
+	// On Core Profile / MGL, the legacy GL_EXT_framebuffer_object extension is not exported,
+	// but core OpenGL 3.0+ framebuffer objects are fully available.
+	// Alias EXT function pointers to core ones so legacy FBO code works smoothly.
+	if (glad_glBindFramebufferEXT == nullptr && glad_glBindFramebuffer != nullptr) {
+		GLAD_GL_EXT_framebuffer_object = 1;
+		glad_glBindFramebufferEXT = glad_glBindFramebuffer;
+		glad_glDeleteFramebuffersEXT = glad_glDeleteFramebuffers;
+		glad_glGenFramebuffersEXT = glad_glGenFramebuffers;
+		glad_glCheckFramebufferStatusEXT = glad_glCheckFramebufferStatus;
+		glad_glFramebufferTexture1DEXT = glad_glFramebufferTexture1D;
+		glad_glFramebufferTexture2DEXT = glad_glFramebufferTexture2D;
+		glad_glFramebufferTexture3DEXT = glad_glFramebufferTexture3D;
+		glad_glFramebufferRenderbufferEXT = glad_glFramebufferRenderbuffer;
+		glad_glGetFramebufferAttachmentParameterivEXT = glad_glGetFramebufferAttachmentParameteriv;
+		glad_glGenerateMipmapEXT = glad_glGenerateMipmap;
+		glad_glGenRenderbuffersEXT = glad_glGenRenderbuffers;
+		glad_glDeleteRenderbuffersEXT = glad_glDeleteRenderbuffers;
+		glad_glBindRenderbufferEXT = glad_glBindRenderbuffer;
+		glad_glRenderbufferStorageEXT = glad_glRenderbufferStorage;
+		glad_glGetRenderbufferParameterivEXT = glad_glGetRenderbufferParameteriv;
+		glad_glIsRenderbufferEXT = glad_glIsRenderbuffer;
+		glad_glIsFramebufferEXT = glad_glIsFramebuffer;
+		glad_glBlitFramebufferEXT = glad_glBlitFramebuffer;
+		glad_glRenderbufferStorageMultisampleEXT = glad_glRenderbufferStorageMultisample;
+		glad_glFramebufferTextureLayerEXT = glad_glFramebufferTextureLayer;
+	}
+
 	if (!CheckGLContextVersion(minCtx))
 	{
 		int ctxProfile = 0;
@@ -826,8 +859,29 @@ void CGlobalRendering::CheckGLExtensions()
 		return;
 
 	const bool normalizeLegacyExtensions = PlatformGLValidation::ShouldNormalizeLegacyExtensions();
-	if (normalizeLegacyExtensions)
+	if (normalizeLegacyExtensions) {
 		LOG_L(L_WARNING, "Normalizing legacy extension validation for macOS/MGL Core-profile context");
+		GLAD_GL_ARB_vertex_buffer_object = 1;
+		GLAD_GL_ARB_vertex_array_object = 1;
+		GLAD_GL_ARB_map_buffer_range = 1;
+		GLAD_GL_ARB_framebuffer_object = 1;
+		GLAD_GL_ARB_uniform_buffer_object = 1;
+		GLAD_GL_ARB_copy_buffer = 1;
+		GLAD_GL_ARB_explicit_attrib_location = 1;
+		GLAD_GL_ARB_instanced_arrays = 1;
+		GLAD_GL_ARB_pixel_buffer_object = 1;
+		GLAD_GL_EXT_pixel_buffer_object = 1;
+		GLAD_GL_ARB_texture_compression = 1;
+		GLAD_GL_ARB_texture_non_power_of_two = 1;
+		GLAD_GL_ARB_texture_float = 1;
+		GLAD_GL_ARB_multitexture = 1;
+		GLAD_GL_ARB_texture_env_combine = 1;
+		GLAD_GL_ARB_vertex_shader = 1;
+		GLAD_GL_ARB_fragment_shader = 1;
+		GLAD_GL_ARB_draw_elements_base_vertex = 1;
+		GLAD_GL_ARB_multi_draw_indirect = 1;
+		GLAD_GL_ARB_draw_indirect = 1;
+	}
 
 	char extMsg[128] = {0};
 	char errMsg[2048] = {0};
@@ -1729,15 +1783,22 @@ void CGlobalRendering::UpdateScreenMatrices()
 	// .x := screen width (meters), .y := eye-to-screen (meters)
 	static float2 screenParameters = {0.36f, 0.60f};
 
-	const int remScreenSize = screenSizeY - winSizeY;  // remaining desktop size (ssy >= wsy)
-	const int bottomWinCoor = remScreenSize - winPosY; // *bottom*-left origin
+	const float sx = pixelScaleX;
+	const float sy = pixelScaleY;
+	const float ssx = screenSizeX * sx;
+	const float ssy = screenSizeY * sy;
+	const float wsx = winSizeX * sx;
+	const float wsy = winSizeY * sy;
+	const float wpx = winPosX * sx;
+	const float wpy = winPosY * sy;
 
-	const float vpx = viewPosX + winPosX;
+	const float remScreenSize = ssy - wsy;             // remaining desktop size (ssy >= wsy)
+	const float bottomWinCoor = remScreenSize - wpy;   // *bottom*-left origin
+
+	const float vpx = viewPosX + wpx;
 	const float vpy = viewPosY + bottomWinCoor;
-	const float vsx = viewSizeX; // same as winSizeX except in dual-screen mode
-	const float vsy = viewSizeY; // same as winSizeY
-	const float ssx = screenSizeX;
-	const float ssy = screenSizeY;
+	const float vsx = viewSizeX; // physical drawable pixels
+	const float vsy = viewSizeY; // physical drawable pixels
 	const float hssx = 0.5f * ssx;
 	const float hssy = 0.5f * ssy;
 
@@ -1810,9 +1871,24 @@ void CGlobalRendering::UpdateGLGeometry()
 	LOG("[GR::%s][2] winSize=<%d,%d>", __func__, winSizeX, winSizeY);
 }
 
+void CGlobalRendering::BindCoreProfileDefaultVAO()
+{
+#if defined(__APPLE__)
+	if (globalRenderingInfo.glContextIsCore)
+	{
+		if (coreProfileDefaultVAO == 0 && glGenVertexArrays != nullptr)
+			glGenVertexArrays(1, &coreProfileDefaultVAO);
+		if (coreProfileDefaultVAO != 0 && glBindVertexArray != nullptr)
+			glBindVertexArray(coreProfileDefaultVAO);
+	}
+#endif
+}
+
 void CGlobalRendering::InitGLState()
 {
 	LOG("[GR::%s]", __func__);
+
+	BindCoreProfileDefaultVAO();
 
 	glShadeModel(GL_SMOOTH);
 

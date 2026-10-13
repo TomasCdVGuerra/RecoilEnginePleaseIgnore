@@ -5,7 +5,7 @@ precision highp float;
 precision mediump float;
 #endif
 
-#if (GL_ARB_conservative_depth == 1 && SUPPORT_DEPTH_LAYOUT == 1)
+#if (defined(GL_ARB_conservative_depth) && SUPPORT_DEPTH_LAYOUT == 1)
 	layout(depth_unchanged) out float gl_FragDepth;
 #endif
 

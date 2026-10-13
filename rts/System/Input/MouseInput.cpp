@@ -26,6 +26,7 @@
 
 #include "Game/UI/MouseHandler.h"
 #include "Rendering/GlobalRendering.h"
+#include "System/Log/ILog.h"
 #include "System/MainDefines.h"
 #include "System/SafeUtil.h"
 
@@ -79,6 +80,11 @@ bool IMouseInput::HandleSDLMouseEvent(const SDL_Event& event)
 		case SDL_MOUSEBUTTONDOWN: {
 			const int2 pixelPos = WindowToPixelCoords(event.button.x, event.button.y);
 			mousepos = pixelPos;
+
+			LOG_L(L_INFO, "[MouseInput] SDL_MOUSEBUTTONDOWN button=%d raw_win=(%d, %d) scaled_phys=(%d, %d) pixelScale=(%.2f, %.2f)",
+				event.button.button, event.button.x, event.button.y, pixelPos.x, pixelPos.y,
+				(globalRendering != nullptr ? globalRendering->pixelScaleX : 1.0f),
+				(globalRendering != nullptr ? globalRendering->pixelScaleY : 1.0f));
 
 			// suppress if the button is already held via input emulation
 			if (mouse != nullptr && !mouse->IsButtonEmulated(event.button.button))

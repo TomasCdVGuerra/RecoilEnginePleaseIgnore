@@ -312,8 +312,10 @@ void CWorldDrawer::Draw() const
 	glEnable(GL_DEPTH_TEST);
 	glDisable(GL_BLEND);
 	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	glDisable(GL_SCISSOR_TEST);
 
 	camera->Update();
+	globalRendering->LoadViewport();
 
 	DrawOpaqueObjects();
 	DrawAlphaObjects();

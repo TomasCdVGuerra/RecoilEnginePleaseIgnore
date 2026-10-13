@@ -13,6 +13,25 @@
 
 // Provide storage for globalRenderingInfo in unit test environment
 GlobalRenderingInfo globalRenderingInfo;
+CGlobalRendering* globalRendering = nullptr;
+
+CGlobalRendering::CGlobalRendering() {}
+CGlobalRendering::~CGlobalRendering() {}
+
+CMatrix44f CMatrix44f::operator*(const CMatrix44f& m2) const
+{
+	CMatrix44f mout;
+	for (int i = 0; i < 4; ++i) {
+		for (int j = 0; j < 4; ++j) {
+			float sum = 0.0f;
+			for (int k = 0; k < 4; ++k) {
+				sum += m[k * 4 + i] * m2.m[j * 4 + k];
+			}
+			mout.m[j * 4 + i] = sum;
+		}
+	}
+	return mout;
+}
 
 namespace Shader {
 
@@ -112,21 +131,79 @@ static void APIENTRY Intercept_glGetFloatv(GLenum pname, GLfloat* params)
 	}
 }
 
+static GLint s_mockBoundVAO = 0;
+static GLuint s_mockGenVAOId = 100;
+static int s_glGenVertexArraysCalls = 0;
+static int s_glBindVertexArrayCalls = 0;
+static int s_glGetIntegervCalls = 0;
+
+static void APIENTRY Intercept_glGetIntegerv(GLenum pname, GLint* params)
+{
+	s_glGetIntegervCalls++;
+	if (pname == GL_VERTEX_ARRAY_BINDING) {
+		*params = s_mockBoundVAO;
+	}
+}
+
+static void APIENTRY Intercept_glGenVertexArrays(GLsizei n, GLuint* arrays)
+{
+	s_glGenVertexArraysCalls++;
+	for (GLsizei i = 0; i < n; ++i) {
+		arrays[i] = s_mockGenVAOId++;
+	}
+}
+
+static void APIENTRY Intercept_glBindVertexArray(GLuint array)
+{
+	s_glBindVertexArrayCalls++;
+	s_mockBoundVAO = static_cast<GLint>(array);
+}
+
+struct ScopedVAOBindingFixture {
+	decltype(glad_glGetIntegerv) prev_glGetIntegerv;
+	decltype(glad_glGenVertexArrays) prev_glGenVertexArrays;
+	decltype(glad_glBindVertexArray) prev_glBindVertexArray;
+
+	ScopedVAOBindingFixture()
+	{
+		prev_glGetIntegerv = glad_glGetIntegerv;
+		prev_glGenVertexArrays = glad_glGenVertexArrays;
+		prev_glBindVertexArray = glad_glBindVertexArray;
+
+		glad_glGetIntegerv = Intercept_glGetIntegerv;
+		glad_glGenVertexArrays = Intercept_glGenVertexArrays;
+		glad_glBindVertexArray = Intercept_glBindVertexArray;
+
+		s_mockBoundVAO = 0;
+		s_mockGenVAOId = 100;
+		s_glGenVertexArraysCalls = 0;
+		s_glBindVertexArrayCalls = 0;
+		s_glGetIntegervCalls = 0;
+	}
+
+	~ScopedVAOBindingFixture()
+	{
+		glad_glGetIntegerv = prev_glGetIntegerv;
+		glad_glGenVertexArrays = prev_glGenVertexArrays;
+		glad_glBindVertexArray = prev_glBindVertexArray;
+	}
+};
+
 struct RenderBuffersTestFixture {
-	decltype(glad_glGetFloatv) prev_glGetFloatv;
+	CGlobalRendering gr;
 
 	RenderBuffersTestFixture()
 	{
-		prev_glGetFloatv = glad_glGetFloatv;
-		glad_glGetFloatv = Intercept_glGetFloatv;
-		s_glGetFloatvCalls = 0;
-		std::fill(std::begin(s_mockModelView), std::end(s_mockModelView), 0.0f);
-		std::fill(std::begin(s_mockProjection), std::end(s_mockProjection), 0.0f);
+		globalRendering = &gr;
+		gr.screenProjMatrix.LoadIdentity();
+		gr.screenViewMatrix.LoadIdentity();
+		PlatformShaderProfile::SetActive2DMatrix(CMatrix44f::Identity());
 	}
 
 	~RenderBuffersTestFixture()
 	{
-		glad_glGetFloatv = prev_glGetFloatv;
+		globalRendering = nullptr;
+		PlatformShaderProfile::SetActive2DMatrix(CMatrix44f::Identity());
 	}
 };
 
@@ -135,15 +212,11 @@ struct RenderBuffersTestFixture {
 TEST_CASE_METHOD(RenderBuffersTestFixture, "PlatformShaderProfile: UploadCoreMvpMatrix null program safety", "[RenderBuffers]")
 {
 	PlatformShaderProfile::UploadCoreMvpMatrix(nullptr);
-	CHECK(s_glGetFloatvCalls == 0);
+	SUCCEED();
 }
 
 TEST_CASE_METHOD(RenderBuffersTestFixture, "PlatformShaderProfile: UploadCoreMvpMatrix identity transformation", "[RenderBuffers]")
 {
-	// Set both ModelView and Projection to Identity 4x4 (column-major)
-	s_mockModelView[0]  = 1.0f; s_mockModelView[5]  = 1.0f; s_mockModelView[10] = 1.0f; s_mockModelView[15] = 1.0f;
-	s_mockProjection[0] = 1.0f; s_mockProjection[5] = 1.0f; s_mockProjection[10] = 1.0f; s_mockProjection[15] = 1.0f;
-
 	MockProgramObject mockProgram;
 	PlatformShaderProfile::UploadCoreMvpMatrix(&mockProgram);
 
@@ -160,25 +233,22 @@ TEST_CASE_METHOD(RenderBuffersTestFixture, "PlatformShaderProfile: UploadCoreMvp
 
 TEST_CASE_METHOD(RenderBuffersTestFixture, "PlatformShaderProfile: UploadCoreMvpMatrix affine transform multiplication", "[RenderBuffers]")
 {
-	// ModelView: Translation by (10, 20, 30)
-	// Column 0
-	s_mockModelView[0] = 1.0f; s_mockModelView[1] = 0.0f; s_mockModelView[2] = 0.0f; s_mockModelView[3] = 0.0f;
-	// Column 1
-	s_mockModelView[4] = 0.0f; s_mockModelView[5] = 1.0f; s_mockModelView[6] = 0.0f; s_mockModelView[7] = 0.0f;
-	// Column 2
-	s_mockModelView[8] = 0.0f; s_mockModelView[9] = 0.0f; s_mockModelView[10] = 1.0f; s_mockModelView[11] = 0.0f;
-	// Column 3 (translation)
-	s_mockModelView[12] = 10.0f; s_mockModelView[13] = 20.0f; s_mockModelView[14] = 30.0f; s_mockModelView[15] = 1.0f;
+	// Screen projection: Non-uniform scale by (2, 3, 4)
+	gr.screenProjMatrix.LoadIdentity();
+	gr.screenProjMatrix[0]  = 2.0f;
+	gr.screenProjMatrix[5]  = 3.0f;
+	gr.screenProjMatrix[10] = 4.0f;
+	gr.screenProjMatrix[15] = 1.0f;
 
-	// Projection: Non-uniform scale by (2, 3, 4)
-	// Column 0
-	s_mockProjection[0] = 2.0f; s_mockProjection[1] = 0.0f; s_mockProjection[2] = 0.0f; s_mockProjection[3] = 0.0f;
-	// Column 1
-	s_mockProjection[4] = 0.0f; s_mockProjection[5] = 3.0f; s_mockProjection[6] = 0.0f; s_mockProjection[7] = 0.0f;
-	// Column 2
-	s_mockProjection[8] = 0.0f; s_mockProjection[9] = 0.0f; s_mockProjection[10] = 4.0f; s_mockProjection[11] = 0.0f;
-	// Column 3
-	s_mockProjection[12] = 0.0f; s_mockProjection[13] = 0.0f; s_mockProjection[14] = 0.0f; s_mockProjection[15] = 1.0f;
+	// Screen view: Identity
+	gr.screenViewMatrix.LoadIdentity();
+
+	// Active 2D matrix: Translation by (10, 20, 30)
+	CMatrix44f trans = CMatrix44f::Identity();
+	trans[12] = 10.0f;
+	trans[13] = 20.0f;
+	trans[14] = 30.0f;
+	PlatformShaderProfile::SetActive2DMatrix(trans);
 
 	MockProgramObject mockProgram;
 	PlatformShaderProfile::UploadCoreMvpMatrix(&mockProgram);
@@ -187,7 +257,7 @@ TEST_CASE_METHOD(RenderBuffersTestFixture, "PlatformShaderProfile: UploadCoreMvp
 	CHECK(mockProgram.lastUniformName == "u_mvpMatrix");
 	CHECK_FALSE(mockProgram.lastTranspose);
 
-	// Expected MVP = Projection * ModelView:
+	// Expected MVP = screenProj * screenView * s_active2DMatrix:
 	// Column 0: (2, 0, 0, 0)
 	CHECK(mockProgram.lastMatrix[0] == Catch::Approx(2.0f));
 	CHECK(mockProgram.lastMatrix[1] == Catch::Approx(0.0f));
@@ -211,6 +281,20 @@ TEST_CASE_METHOD(RenderBuffersTestFixture, "PlatformShaderProfile: UploadCoreMvp
 	CHECK(mockProgram.lastMatrix[13] == Catch::Approx(60.0f));
 	CHECK(mockProgram.lastMatrix[14] == Catch::Approx(120.0f));
 	CHECK(mockProgram.lastMatrix[15] == Catch::Approx(1.0f));
+}
+
+TEST_CASE_METHOD(RenderBuffersTestFixture, "PlatformShaderProfile: UploadCoreMvpMatrix null globalRendering fallback", "[RenderBuffers]")
+{
+	globalRendering = nullptr;
+
+	MockProgramObject mockProgram;
+	PlatformShaderProfile::UploadCoreMvpMatrix(&mockProgram);
+
+	CHECK(mockProgram.uploadCount == 1);
+	for (int i = 0; i < 16; ++i) {
+		float expected = (i % 5 == 0) ? 1.0f : 0.0f;
+		CHECK(mockProgram.lastMatrix[i] == Catch::Approx(expected).margin(0.0001f));
+	}
 }
 
 TEST_CASE("PlatformShaderProfile: RequiresCoreShaderHeader predicate", "[RenderBuffers]")
@@ -246,3 +330,47 @@ TEST_CASE("RenderBuffers: Shader template definitions", "[RenderBuffers]")
 		CHECK(compatSrc.find("u_mvpMatrix") == std::string::npos);
 	}
 }
+
+TEST_CASE_METHOD(ScopedVAOBindingFixture, "PlatformShaderProfile: ScopedVAOBinding under non-core context", "[RenderBuffers]")
+{
+	globalRenderingInfo.glContextIsCore = false;
+	{
+		PlatformShaderProfile::ScopedVAOBinding guard;
+		CHECK_FALSE(guard.rebound);
+	}
+	CHECK(s_glGetIntegervCalls == 0);
+	CHECK(s_glBindVertexArrayCalls == 0);
+}
+
+TEST_CASE_METHOD(ScopedVAOBindingFixture, "PlatformShaderProfile: ScopedVAOBinding when VAO is already bound", "[RenderBuffers]")
+{
+	globalRenderingInfo.glContextIsCore = true;
+	s_mockBoundVAO = 42;
+	{
+		PlatformShaderProfile::ScopedVAOBinding guard;
+#if defined(__APPLE__)
+		CHECK(guard.prevVAO == 42);
+		CHECK_FALSE(guard.rebound);
+#endif
+	}
+	CHECK(s_mockBoundVAO == 42);
+}
+
+TEST_CASE_METHOD(ScopedVAOBindingFixture, "PlatformShaderProfile: ScopedVAOBinding binds dummy VAO when none bound", "[RenderBuffers]")
+{
+	globalRenderingInfo.glContextIsCore = true;
+	s_mockBoundVAO = 0;
+	{
+		PlatformShaderProfile::ScopedVAOBinding guard;
+#if defined(__APPLE__)
+		CHECK(guard.rebound);
+		CHECK(guard.prevVAO == 0);
+		CHECK(s_mockBoundVAO > 0);
+#endif
+	}
+#if defined(__APPLE__)
+	// After destruction, previous VAO (0) is restored
+	CHECK(s_mockBoundVAO == 0);
+#endif
+}
+

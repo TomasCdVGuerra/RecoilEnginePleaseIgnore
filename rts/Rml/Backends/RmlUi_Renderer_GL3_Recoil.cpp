@@ -31,6 +31,7 @@
 #include "RmlUi_Renderer_GL3_Recoil.h"
 #include <RmlUi/Core/Log.h>
 
+#include "Rendering/GlobalRendering.h"
 #include "Rendering/GL/VAO.h"
 #include "Rendering/GL/VBO.h"
 #include "Rendering/GL/myGL.h"
@@ -712,7 +713,17 @@ void RenderInterface_GL3_Recoil::SetViewport(int width, int height, int offset_x
 	viewport_height = Rml::Math::Max(height, 1);
 	viewport_offset_x = offset_x;
 	viewport_offset_y = offset_y;
-	projection = Rml::Matrix4f::ProjectOrtho(0, (float) viewport_width, (float) viewport_height, 0, -10000, 10000);
+
+	// Physical drawable size is used for glViewport and layer framebuffers.
+	// The orthographic projection matrix projects from logical context space to clip space.
+	const float logical_width = (globalRendering != nullptr && globalRendering->pixelScaleX > 0.0f)
+		? ((float) viewport_width / globalRendering->pixelScaleX)
+		: (float) viewport_width;
+	const float logical_height = (globalRendering != nullptr && globalRendering->pixelScaleY > 0.0f)
+		? ((float) viewport_height / globalRendering->pixelScaleY)
+		: (float) viewport_height;
+
+	projection = Rml::Matrix4f::ProjectOrtho(0, logical_width, logical_height, 0, -10000, 10000);
 }
 
 void RenderInterface_GL3_Recoil::BeginFrame()
@@ -1007,6 +1018,14 @@ void RenderInterface_GL3_Recoil::EnableScissorRegion(bool enable)
 
 void RenderInterface_GL3_Recoil::SetScissorRegion(Rml::Rectanglei region)
 {
+	if (region.Valid() && globalRendering != nullptr) {
+		const float scaleX = globalRendering->pixelScaleX;
+		const float scaleY = globalRendering->pixelScaleY;
+		region.p0.x = (int)std::round(region.p0.x * scaleX);
+		region.p0.y = (int)std::round(region.p0.y * scaleY);
+		region.p1.x = (int)std::round(region.p1.x * scaleX);
+		region.p1.y = (int)std::round(region.p1.y * scaleY);
+	}
 	SetScissor(region);
 }
 
