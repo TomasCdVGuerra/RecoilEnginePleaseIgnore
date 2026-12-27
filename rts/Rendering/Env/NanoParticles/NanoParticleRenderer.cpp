@@ -13,6 +13,8 @@
 #include "Game/Camera.h"
 #include "Game/GlobalUnsynced.h"
 #include "Rendering/GlobalRendering.h"
+#include "Rendering/GlobalRenderingInfo.h"
+#include "Rendering/GL/CoreMatrixTracker.h"
 #include "Rendering/GL/RenderBuffers.h"
 #include "Rendering/GL/SubState.h"
 #include "Rendering/Shaders/Shader.h"
@@ -711,6 +713,19 @@ void Renderer::Draw(bool drawAboveWater, bool drawBelowWater, bool drawReflectio
 	const CCamera::Frustum& frustum = camera->GetFrustum();
 
 	shader->Enable();
+#if defined(__APPLE__)
+	if (globalRenderingInfo.glContextIsCore) {
+		CoreMatrixTracker::UploadActiveMatrices(shader->GetObjID());
+		static bool loggedOnce = false;
+		if (!loggedOnce) {
+			loggedOnce = true;
+			const unsigned int prog = shader->GetObjID();
+			GLint locMVP = glGetUniformLocation(prog, "recoil_ModelViewProjectionMatrix");
+			LOG_L(L_DEBUG, "[NanoParticles] Draw() uploaded active matrices to shader (prog=%u, locMVP=%d, instances=%zu)",
+				prog, locMVP, instanceBuffer.count);
+		}
+	}
+#endif
 	shader->SetUniform("animationFrame", frame + globalRendering->timeOffset);
 	shader->SetUniform("cameraPos",   camPos.x,   camPos.y,   camPos.z);
 	shader->SetUniform("cameraRight", camRight.x, camRight.y, camRight.z);

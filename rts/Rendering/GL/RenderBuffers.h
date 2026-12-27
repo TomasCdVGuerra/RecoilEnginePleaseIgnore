@@ -13,6 +13,7 @@
 #include "Rendering/Shaders/ShaderHandler.h"
 #include "Rendering/GlobalRenderingInfo.h"
 #include "Rendering/GlobalRendering.h"
+#include "Rendering/GL/CoreMatrixTracker.h"
 #include "Game/Camera.h"
 
 #include <fmt/format.h>
@@ -33,8 +34,16 @@ class TypedRenderBuffer;
 namespace PlatformShaderProfile
 {
 	inline CMatrix44f s_active2DMatrix = CMatrix44f::Identity();
+	inline CMatrix44f s_active2DProjMatrix = CMatrix44f::Identity();
+	inline bool s_useCustom2DProj = false;
+
 	inline void SetActive2DMatrix(const CMatrix44f& m) { s_active2DMatrix = m; }
 	inline const CMatrix44f& GetActive2DMatrix() { return s_active2DMatrix; }
+
+	inline void SetActive2DProjMatrix(const CMatrix44f& m) { s_active2DProjMatrix = m; s_useCustom2DProj = true; }
+	inline void ResetActive2DProjMatrix() { s_useCustom2DProj = false; s_active2DProjMatrix = CMatrix44f::Identity(); }
+	inline bool HasCustom2DProjMatrix() { return s_useCustom2DProj; }
+	inline const CMatrix44f& GetActive2DProjMatrix() { return s_active2DProjMatrix; }
 
 	inline bool RequiresCoreShaderHeader()
 	{
@@ -45,25 +54,31 @@ namespace PlatformShaderProfile
 #endif
 	}
 
-	inline void UploadCoreMvpMatrix(Shader::IProgramObject *program, bool is2D = true)
+	inline CMatrix44f ComputeCoreMvpMatrix(bool is2D = true)
 	{
-		if (program == nullptr)
-			return;
-
-		if (program->GetName() == "[GL-Font]")
-			is2D = true;
-
 		CMatrix44f mvp;
-		if (is2D || CCamera::GetActive() == nullptr)
+		if (s_useCustom2DProj)
+		{
+			mvp = s_active2DProjMatrix * s_active2DMatrix;
+		}
+		else if (is2D || CCamera::GetActive() == nullptr)
 		{
 			if (globalRendering != nullptr)
 				mvp = globalRendering->screenProjMatrix * globalRendering->screenViewMatrix * s_active2DMatrix;
 		}
 		else
 		{
-			mvp = CCamera::GetActive()->GetViewProjectionMatrix();
+			mvp = CCamera::GetActive()->GetProjectionMatrix() * CoreMatrixTracker::GetModelViewMatrix();
 		}
+		return mvp;
+	}
 
+	inline void UploadCoreMvpMatrix(Shader::IProgramObject *program, bool is2D = true)
+	{
+		if (program == nullptr)
+			return;
+
+		const CMatrix44f mvp = ComputeCoreMvpMatrix(is2D);
 		program->SetUniformMatrix4x4("u_mvpMatrix", false, &mvp.m[0]);
 	}
 
@@ -314,7 +329,7 @@ private:
 			static bool logged = false;
 			if (!logged)
 			{
-				LOG_L(L_WARNING, "Normalizing GLSL shader header for macOS/MGL Core-profile context");
+				LOG_L(L_DEBUG, "Normalizing GLSL shader header for macOS/MGL Core-profile context");
 				logged = true;
 			}
 		}
@@ -712,6 +727,34 @@ public:
 		indcs.emplace_back(baseIndex + 2);
 	}
 
+	void AddLine(const VertType &v0, const VertType &v1)
+	{
+		if (readOnly)
+			return;
+
+		const IndcType baseIndex = static_cast<IndcType>(verts.size());
+
+		verts.emplace_back(v0);
+		verts.emplace_back(v1);
+
+		indcs.emplace_back(baseIndex + 0);
+		indcs.emplace_back(baseIndex + 1);
+	}
+
+	void AddLine(VertType &&v0, VertType &&v1)
+	{
+		if (readOnly)
+			return;
+
+		const IndcType baseIndex = static_cast<IndcType>(verts.size());
+
+		verts.emplace_back(std::move(v0));
+		verts.emplace_back(std::move(v1));
+
+		indcs.emplace_back(baseIndex + 0);
+		indcs.emplace_back(baseIndex + 1);
+	}
+
 	// render with DrawElements(GL_LINES)
 	void AddQuadLines(const std::vector<VertType> &vs)
 	{
@@ -767,6 +810,20 @@ public:
 	// (valid until the next SwapBuffer(), i.e. within the current draw frame)
 	std::pair<size_t, size_t> GetPendingElemsRange() const {
 		return { eboStartIndex, indcs.size() - eboStartIndex };
+	}
+
+	void ExtractPendingTriangles(std::vector<VertType>& outTriangles) const
+	{
+		const size_t indcsCount = indcs.size() - eboStartIndex;
+		if (indcsCount == 0)
+			return;
+		outTriangles.reserve(outTriangles.size() + indcsCount);
+		for (size_t i = eboStartIndex; i < indcs.size(); ++i) {
+			const IndcType idx = indcs[i];
+			if (idx < verts.size()) {
+				outTriangles.push_back(verts[idx]);
+			}
+		}
 	}
 
 	TypedRenderBuffer<T> CopyCurrent(bool readOnly) const;
@@ -1052,7 +1109,11 @@ inline void TypedRenderBuffer<T>::DrawArrays(uint32_t mode, bool rewind)
 
 	if (PlatformShaderProfile::RequiresCoreShaderHeader())
 	{
-		PlatformShaderProfile::UploadCoreMvpMatrix(shaderHandler->GetCurrentlyBoundProgram(), (T::attributeDefs[0].count == 2));
+		Shader::IProgramObject* prog = shaderHandler->GetCurrentlyBoundProgram();
+		if (prog != nullptr && prog->GetName() != "[GL-Font]")
+		{
+			PlatformShaderProfile::UploadCoreMvpMatrix(prog, (T::attributeDefs[0].count == 2));
+		}
 	}
 
 	UploadVBO();
@@ -1080,7 +1141,11 @@ inline void TypedRenderBuffer<T>::DrawElements(uint32_t mode, bool rewind)
 
 	if (PlatformShaderProfile::RequiresCoreShaderHeader())
 	{
-		PlatformShaderProfile::UploadCoreMvpMatrix(shaderHandler->GetCurrentlyBoundProgram(), (T::attributeDefs[0].count == 2));
+		Shader::IProgramObject* prog = shaderHandler->GetCurrentlyBoundProgram();
+		if (prog != nullptr && prog->GetName() != "[GL-Font]")
+		{
+			PlatformShaderProfile::UploadCoreMvpMatrix(prog, (T::attributeDefs[0].count == 2));
+		}
 	}
 
 	UploadVBO();
@@ -1141,7 +1206,11 @@ inline void TypedRenderBuffer<T>::DrawElementsRange(uint32_t mode, size_t eboRan
 #endif
 	if (PlatformShaderProfile::RequiresCoreShaderHeader())
 	{
-		PlatformShaderProfile::UploadCoreMvpMatrix(shaderHandler->GetCurrentlyBoundProgram(), (T::attributeDefs[0].count == 2));
+		Shader::IProgramObject* prog = shaderHandler->GetCurrentlyBoundProgram();
+		if (prog != nullptr && prog->GetName() != "[GL-Font]")
+		{
+			PlatformShaderProfile::UploadCoreMvpMatrix(prog, (T::attributeDefs[0].count == 2));
+		}
 	}
 	vao.Bind();
 #ifndef HEADLESS

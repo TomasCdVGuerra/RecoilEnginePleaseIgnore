@@ -13,6 +13,8 @@
 #include "Lua/LuaParser.h"
 #include "Rendering/GroundFlash.h"
 #include "Rendering/GlobalRendering.h"
+#include "Rendering/GlobalRenderingInfo.h"
+#include "Rendering/GL/CoreMatrixTracker.h"
 #include "Rendering/ShadowHandler.h"
 #include "Rendering/Units/UnitDrawer.h"
 #include "Rendering/Env/ISky.h"
@@ -971,6 +973,20 @@ void CProjectileDrawer::DrawAlpha(bool drawAboveWater, bool drawBelowWater, bool
 		const auto& sky = ISky::GetSky();
 
 		fxShader->Enable();
+#if defined(__APPLE__)
+		if (globalRenderingInfo.glContextIsCore) {
+			CoreMatrixTracker::UploadActiveMatrices(fxShader->GetObjID());
+			static bool loggedOnce = false;
+			if (!loggedOnce) {
+				loggedOnce = true;
+				const unsigned int prog = fxShader->GetObjID();
+				GLint locMV = glGetUniformLocation(prog, "recoil_ModelViewMatrix");
+				GLint locProj = glGetUniformLocation(prog, "recoil_ProjectionMatrix");
+				LOG_L(L_DEBUG, "[ProjectileDrawer] DrawAlpha() uploaded active matrices to fxShader (prog=%u, locMV=%d, locProj=%d)",
+					prog, locMV, locProj);
+			}
+		}
+#endif
 		fxShader->SetFlag("SMOOTH_PARTICLES", needSoften);
 		fxShader->SetFlag("USE_TEXTURE_ARRAY", (textureAtlas->GetNumPages() > 1));
 		fxShader->SetUniform("clipPlane", clipPlane[0], clipPlane[1], clipPlane[2], clipPlane[3]);
@@ -1094,6 +1110,11 @@ void CProjectileDrawer::DrawShadowTransparent()
 	textureAtlas->BindTexture();
 
 	fxShadowShader->Enable();
+#if defined(__APPLE__)
+	if (globalRenderingInfo.glContextIsCore) {
+		CoreMatrixTracker::UploadActiveMatrices(fxShadowShader->GetObjID());
+	}
+#endif
 	fxShadowShader->SetFlag("USE_TEXTURE_ARRAY", (textureAtlas->GetNumPages() > 1));
 	fxShadowShader->SetUniform("shadowColorMode", shadowHandler.shadowColorMode > 0 ? 1.0f : 0.0f);
 
@@ -1207,6 +1228,11 @@ void CProjectileDrawer::DrawGroundFlashes()
 	const auto& sky = ISky::GetSky();
 
 	fxShader->Enable();
+#if defined(__APPLE__)
+	if (globalRenderingInfo.glContextIsCore) {
+		CoreMatrixTracker::UploadActiveMatrices(fxShader->GetObjID());
+	}
+#endif
 	fxShader->SetFlag("USE_TEXTURE_ARRAY", (groundFXAtlas->GetNumPages() > 1));
 	fxShader->SetUniform("alphaCtrl", 0.01f, 1.0f, 0.0f, 0.0f);
 	fxShader->SetUniform("softenThreshold", -CProjectileDrawer::softenThreshold[1]);
