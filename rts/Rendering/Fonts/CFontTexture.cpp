@@ -648,6 +648,13 @@ static std::shared_ptr<FontFace> GetFontForCharacters(const std::vector<char32_t
 /*******************************************************************************/
 
 
+int CFontTexture::GetSize() const
+{
+	const float scale = (globalRendering != nullptr && globalRendering->pixelScaleY > 0.0f) ? globalRendering->pixelScaleY : 1.0f;
+	return std::max(1, (int)std::round(fontSize / scale));
+}
+
+
 CFontTexture::CFontTexture(const std::string& fontfile, int size, int _outlinesize, float  _outlineweight)
 	: outlineSize(_outlinesize)
 	, outlineWeight(_outlineweight)
