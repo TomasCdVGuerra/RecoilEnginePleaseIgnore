@@ -5,6 +5,7 @@
 #include "Rendering/GlobalRendering.h"
 #include "Rendering/GL/FBO.h"
 #include "Rendering/GL/TexBind.h"
+#include "Rendering/GL/RenderBuffers.h"
 #include "System/SpringMath.h"
 #include "System/StringUtil.h"
 #include "System/Log/ILog.h"
@@ -57,19 +58,24 @@ std::string LuaTextures::Create(const Texture& tex)
 
 	glClearErrors("LuaTex", __func__, globalRendering->glDebugErrors);
 
-	GLenum dataFormat = GL::GetDataFormatFromInternalFormat(tex.format);
-	GLenum dataType   = GL::GetDataTypeFromInternalFormat(tex.format);
+	GLenum internalFormat = tex.format;
+	if (PlatformShaderProfile::RequiresCoreShaderHeader() && internalFormat == GL_RGBA) {
+		internalFormat = GL_RGBA8;
+	}
+
+	GLenum dataFormat = GL::GetDataFormatFromInternalFormat(internalFormat);
+	GLenum dataType   = GL::GetDataTypeFromInternalFormat(internalFormat);
 
 	switch (tex.target) {
 		case GL_TEXTURE_1D: {
-			glTexImage1D(tex.target, 0, tex.format, tex.xsize                      , tex.border, dataFormat, dataType, nullptr);
+			glTexImage1D(tex.target, 0, internalFormat, tex.xsize                      , tex.border, dataFormat, dataType, nullptr);
 		} break;
 		case GL_TEXTURE_2D: {
-			glTexImage2D(tex.target, 0, tex.format, tex.xsize, tex.ysize           , tex.border, dataFormat, dataType, nullptr);
+			glTexImage2D(tex.target, 0, internalFormat, tex.xsize, tex.ysize           , tex.border, dataFormat, dataType, nullptr);
 		} break;
 		case GL_TEXTURE_2D_ARRAY: [[fallthrough]];
 		case GL_TEXTURE_3D: {
-			glTexImage3D(tex.target, 0, tex.format, tex.xsize, tex.ysize, tex.zsize, tex.border, dataFormat, dataType, nullptr);
+			glTexImage3D(tex.target, 0, internalFormat, tex.xsize, tex.ysize, tex.zsize, tex.border, dataFormat, dataType, nullptr);
 		} break;
 
 		case GL_TEXTURE_2D_MULTISAMPLE: {
@@ -243,11 +249,20 @@ void LuaTextures::FreeAll()
 
 void LuaTextures::ApplyParams(const Texture& tex) const
 {
-	glTexParameteri(tex.target, GL_TEXTURE_WRAP_S, tex.wrap_s);
-	glTexParameteri(tex.target, GL_TEXTURE_WRAP_T, tex.wrap_t);
+	GLenum wrapS = tex.wrap_s;
+	GLenum wrapT = tex.wrap_t;
+	if (tex.fbo != 0 || (tex.xsize & (tex.xsize - 1)) != 0 || (tex.ysize & (tex.ysize - 1)) != 0) {
+		wrapS = GL_CLAMP_TO_EDGE;
+		wrapT = GL_CLAMP_TO_EDGE;
+	}
+
+	glTexParameteri(tex.target, GL_TEXTURE_WRAP_S, wrapS);
+	glTexParameteri(tex.target, GL_TEXTURE_WRAP_T, wrapT);
 	glTexParameteri(tex.target, GL_TEXTURE_WRAP_R, tex.wrap_r);
 	glTexParameteri(tex.target, GL_TEXTURE_MIN_FILTER, tex.min_filter);
 	glTexParameteri(tex.target, GL_TEXTURE_MAG_FILTER, tex.mag_filter);
+	glTexParameteri(tex.target, GL_TEXTURE_BASE_LEVEL, 0);
+	glTexParameteri(tex.target, GL_TEXTURE_MAX_LEVEL, 0);
 	if (tex.cmpFunc != GL_NONE) {
 		glTexParameteri(tex.target, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
 		glTexParameteri(tex.target, GL_TEXTURE_COMPARE_FUNC, tex.cmpFunc);
