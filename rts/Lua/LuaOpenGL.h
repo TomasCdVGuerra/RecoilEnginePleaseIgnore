@@ -120,6 +120,20 @@ class LuaOpenGL {
 		inline static void InitMatrixState(lua_State* L, const char* fn);
 		inline static void CheckMatrixState(lua_State* L, const char* fn, int error);
 
+		struct RenderToTextureScope {
+			GLint prevFBO = 0;
+			GLint prevViewport[4] = {0, 0, 0, 0};
+			GLint prevScissor[4] = {0, 0, 0, 0};
+			GLboolean prevScissorEnabled = GL_FALSE;
+			GLint prevMatrixMode = GL_MODELVIEW;
+			size_t prevMatrixStack2DSize = 0;
+			bool prevCustom2DProj = false;
+			CMatrix44f prevActive2DProj = CMatrix44f::Identity();
+
+			RenderToTextureScope(GLint newFBO, int width, int height);
+			~RenderToTextureScope();
+		};
+
 	protected:
 		static void ResetGLState();
 

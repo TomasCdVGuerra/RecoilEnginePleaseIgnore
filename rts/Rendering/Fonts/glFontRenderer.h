@@ -42,11 +42,15 @@ namespace Shader
 {
 	struct IProgramObject;
 };
+struct CoreFontBatch;
+
 class CglShaderFontRenderer final : public CglFontRenderer
 {
 public:
 	CglShaderFontRenderer();
 	~CglShaderFontRenderer() override;
+
+	static void DrawFontBatch(const CoreFontBatch& batch, const CMatrix44f& active2DMatrix);
 
 	void AddQuadTrianglesPB(VA_TYPE_TC &&tl, VA_TYPE_TC &&tr, VA_TYPE_TC &&br, VA_TYPE_TC &&bl) override;
 	void AddQuadTrianglesOB(VA_TYPE_TC &&tl, VA_TYPE_TC &&tr, VA_TYPE_TC &&br, VA_TYPE_TC &&bl) override;

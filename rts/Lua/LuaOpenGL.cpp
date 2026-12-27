@@ -47,6 +47,7 @@
 #include "Map/MapInfo.h"
 #include "Map/ReadMap.h"
 #include "Rendering/Fonts/glFont.h"
+#include "Rendering/Fonts/glFontRenderer.h"
 #include "Rendering/GlobalRendering.h"
 #include "Rendering/GL/RenderBuffers.h"
 #include "Rendering/LineDrawer.h"
@@ -283,8 +284,10 @@ void LuaOpenGL::Free()
 	occlusionQueries.clear();
 
 #if defined(__APPLE__)
-	LuaCoreDisplayLists::Clear();
-	CLuaDisplayLists::SetDeleteListCallback(nullptr);
+	// NOTE: Do NOT clear LuaCoreDisplayLists or reset the cleanup callback here.
+	// LuaOpenGL::Free() is called during Game teardown (CGame::KillLua), while long-lived
+	// contexts such as CLuaMenu remain active. Display lists are scoped to their owning
+	// CLuaDisplayLists and are cleaned up individually upon context destruction.
 #endif
 }
 
@@ -1010,6 +1013,7 @@ struct ImmVertex {
 static std::vector<unsigned int> s_recordingStack;
 static std::vector<CMatrix44f> s_matrixStack2D;
 static std::array<float, 4> s_coreColor = {1.0f, 1.0f, 1.0f, 1.0f};
+static bool s_explicitColorSet = false;
 
 static inline CMatrix44f GetCurrent2DMatrix()
 {
@@ -1033,6 +1037,12 @@ static void DrawCoreBatch(const CoreDrawBatch& batch)
 
 	PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
 
+	const uint8_t cr = static_cast<uint8_t>(std::clamp(s_coreColor[0], 0.0f, 1.0f) * 255.0f);
+	const uint8_t cg = static_cast<uint8_t>(std::clamp(s_coreColor[1], 0.0f, 1.0f) * 255.0f);
+	const uint8_t cb = static_cast<uint8_t>(std::clamp(s_coreColor[2], 0.0f, 1.0f) * 255.0f);
+	const uint8_t ca = static_cast<uint8_t>(std::clamp(s_coreColor[3], 0.0f, 1.0f) * 255.0f);
+	const SColor activeColor(cr, cg, cb, ca);
+
 	if (batch.hasTexture) {
 		if (batch.texturedVerts.empty())
 			return;
@@ -1054,11 +1064,15 @@ static void DrawCoreBatch(const CoreDrawBatch& batch)
 		sh.SetUniform("tex", 0);
 		PlatformShaderProfile::UploadCoreMvpMatrix(&sh, true);
 		for (size_t i = 0; i + 2 < batch.texturedVerts.size(); i += 3) {
-			rb.AddTriangle(
-				batch.texturedVerts[i + 0],
-				batch.texturedVerts[i + 1],
-				batch.texturedVerts[i + 2]
-			);
+			auto v0 = batch.texturedVerts[i + 0];
+			auto v1 = batch.texturedVerts[i + 1];
+			auto v2 = batch.texturedVerts[i + 2];
+			if (!batch.hasExplicitColor) {
+				v0.c = activeColor;
+				v1.c = activeColor;
+				v2.c = activeColor;
+			}
+			rb.AddTriangle(v0, v1, v2);
 		}
 		rb.DrawElements(GL_TRIANGLES);
 		sh.Disable();
@@ -1071,11 +1085,15 @@ static void DrawCoreBatch(const CoreDrawBatch& batch)
 		sh.Enable();
 		PlatformShaderProfile::UploadCoreMvpMatrix(&sh, true);
 		for (size_t i = 0; i + 2 < batch.untexturedVerts.size(); i += 3) {
-			rb.AddTriangle(
-				batch.untexturedVerts[i + 0],
-				batch.untexturedVerts[i + 1],
-				batch.untexturedVerts[i + 2]
-			);
+			auto v0 = batch.untexturedVerts[i + 0];
+			auto v1 = batch.untexturedVerts[i + 1];
+			auto v2 = batch.untexturedVerts[i + 2];
+			if (!batch.hasExplicitColor) {
+				v0.c = activeColor;
+				v1.c = activeColor;
+				v2.c = activeColor;
+			}
+			rb.AddTriangle(v0, v1, v2);
 		}
 		rb.DrawElements(GL_TRIANGLES);
 		sh.Disable();
@@ -1145,6 +1163,9 @@ static void ExecuteCoreDisplayList(const CoreDisplayList& dlist)
 			case CoreDListCmd::CMD_DRAW_BATCH:
 				DrawCoreBatch(cmd.batch);
 				break;
+			case CoreDListCmd::CMD_DRAW_FONT:
+				CglShaderFontRenderer::DrawFontBatch(cmd.fontBatch, GetCurrent2DMatrix());
+				break;
 		}
 	}
 	while (s_matrixStack2D.size() > initialMatrixStackSize) {
@@ -1175,11 +1196,21 @@ static void FlushBeginEndBatch(GLenum primMode)
 		}
 	}
 
-	const bool useTexture = (s_texEnabled || activeTex != 0 || hasUVs);
+	const bool useTexture = (s_texEnabled || hasUVs);
 
 	CoreDrawBatch batch;
 	batch.hasTexture = useTexture;
-	batch.textureId = activeTex;
+	batch.hasExplicitColor = s_explicitColorSet;
+	if (useTexture) {
+		if (!s_recordingStack.empty()) {
+			// Inside display list: only lock in textureId if explicitly bound inside this display list
+			batch.textureId = s_currentBoundTex;
+		} else {
+			batch.textureId = (s_currentBoundTex != 0) ? s_currentBoundTex : activeTex;
+		}
+	} else {
+		batch.textureId = 0;
+	}
 
 	auto addTri = [&](const ImmVertex& v0, const ImmVertex& v1, const ImmVertex& v2) {
 		if (useTexture) {
@@ -1264,6 +1295,7 @@ void LuaOpenGL::SetupScreenMatrices()
 	s_matrixStack2D.clear();
 	s_matrixStack2D.push_back(CMatrix44f::Identity());
 	PlatformShaderProfile::SetActive2DMatrix(CMatrix44f::Identity());
+	PlatformShaderProfile::ResetActive2DProjMatrix();
 	s_texEnabled = false;
 	s_currentBoundTex = 0;
 	s_currentTexCoords[0] = 0.0f;
@@ -1278,6 +1310,9 @@ void LuaOpenGL::RevertScreenMatrices()
 	glMatrixMode(GL_TEXTURE   ); glLoadIdentity();
 	glMatrixMode(GL_PROJECTION); glLoadIdentity(); gluOrtho2D(0.0f, 1.0f, 0.0f, 1.0f);
 	glMatrixMode(GL_MODELVIEW ); glLoadIdentity();
+#if defined(__APPLE__)
+	PlatformShaderProfile::ResetActive2DProjMatrix();
+#endif
 }
 
 
@@ -3406,7 +3441,7 @@ int LuaOpenGL::TexRect(lua_State* L)
 			CoreDListCmd cmd;
 			cmd.type = CoreDListCmd::CMD_DRAW_BATCH;
 			cmd.batch.hasTexture = true;
-			cmd.batch.textureId = activeTex;
+			cmd.batch.textureId = s_currentBoundTex;
 			cmd.batch.texturedVerts.push_back({ x1, y1, s1, t1, col });
 			cmd.batch.texturedVerts.push_back({ x2, y1, s2, t1, col });
 			cmd.batch.texturedVerts.push_back({ x2, y2, s2, t2, col });
@@ -3423,6 +3458,10 @@ int LuaOpenGL::TexRect(lua_State* L)
 		glActiveTexture(GL_TEXTURE0);
 		if (activeTex != 0) {
 			glBindTexture(GL_TEXTURE_2D, activeTex);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 		}
 		PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
 		auto& rb = RenderBuffer::GetTypedRenderBuffer<VA_TYPE_2DTC>();
@@ -3568,6 +3607,7 @@ int LuaOpenGL::Color(lua_State* L)
 	glColor4fv(color.data());
 #if defined(__APPLE__)
 	s_coreColor = color;
+	s_explicitColorSet = true;
 #endif
 
 	return 0;
@@ -5136,6 +5176,80 @@ int LuaOpenGL::CopyImageSubData(lua_State* L)
  * @param fun(...) function
  * @param ... any Arguments to the function.
  */
+LuaOpenGL::RenderToTextureScope::RenderToTextureScope(GLint newFBO, int width, int height)
+{
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING_EXT, &prevFBO);
+	glGetIntegerv(GL_VIEWPORT, prevViewport);
+	prevScissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
+	if (prevScissorEnabled)
+		glGetIntegerv(GL_SCISSOR_BOX, prevScissor);
+	glGetIntegerv(GL_MATRIX_MODE, &prevMatrixMode);
+
+	prevCustom2DProj = PlatformShaderProfile::HasCustom2DProjMatrix();
+	prevActive2DProj = PlatformShaderProfile::GetActive2DProjMatrix();
+	PlatformShaderProfile::SetActive2DProjMatrix(CMatrix44f::Identity());
+
+#if defined(__APPLE__)
+	prevMatrixStack2DSize = s_matrixStack2D.size();
+	s_matrixStack2D.push_back(CMatrix44f::Identity());
+	PlatformShaderProfile::SetActive2DMatrix(CMatrix44f::Identity());
+#endif
+
+	static int s_r2tLogCount = 0;
+	if (s_r2tLogCount < 15) {
+		s_r2tLogCount++;
+		LOG_L(L_DEBUG, "[R2TDiag::Scope] Enter: prevFBO=%d prevVp=(%d,%d,%d,%d) prevScissor=%d -> newFBO=%d size=(%dx%d)",
+			prevFBO, prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3],
+			prevScissorEnabled, newFBO, width, height);
+	}
+
+	glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, newFBO);
+	glViewport(0, 0, width, height);
+
+	glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity();
+	glMatrixMode(GL_MODELVIEW);  glPushMatrix(); glLoadIdentity();
+}
+
+LuaOpenGL::RenderToTextureScope::~RenderToTextureScope()
+{
+	glMatrixMode(GL_PROJECTION); glPopMatrix();
+	glMatrixMode(GL_MODELVIEW);  glPopMatrix();
+	glMatrixMode(prevMatrixMode);
+
+#if defined(__APPLE__)
+	while (s_matrixStack2D.size() > prevMatrixStack2DSize) {
+		s_matrixStack2D.pop_back();
+	}
+	PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+#endif
+
+	if (prevCustom2DProj) {
+		PlatformShaderProfile::SetActive2DProjMatrix(prevActive2DProj);
+	} else {
+		PlatformShaderProfile::ResetActive2DProjMatrix();
+	}
+
+	glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+	if (prevScissorEnabled) {
+		glEnable(GL_SCISSOR_TEST);
+		glScissor(prevScissor[0], prevScissor[1], prevScissor[2], prevScissor[3]);
+	} else {
+		glDisable(GL_SCISSOR_TEST);
+	}
+
+	glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, prevFBO);
+
+	static int s_r2tExitLogCount = 0;
+	if (s_r2tExitLogCount < 15) {
+		s_r2tExitLogCount++;
+		GLint checkVp[4]; glGetIntegerv(GL_VIEWPORT, checkVp);
+		GLint checkFbo = 0; glGetIntegerv(GL_FRAMEBUFFER_BINDING_EXT, &checkFbo);
+		LOG_L(L_DEBUG, "[R2TDiag::Scope] Exit: restoredFBO=%d (expected %d), restoredVp=(%d,%d,%d,%d) (expected %d,%d,%d,%d)",
+			checkFbo, prevFBO, checkVp[0], checkVp[1], checkVp[2], checkVp[3],
+			prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+	}
+}
+
 int LuaOpenGL::RenderToTexture(lua_State* L)
 {
 	CheckDrawingEnabled(L, __func__);
@@ -5154,25 +5268,11 @@ int LuaOpenGL::RenderToTexture(lua_State* L)
 	if ((tex == nullptr) || (tex->fbo == 0))
 		return 0;
 
-	GLint currentFBO = 0;
-	if (drawMode == DRAW_WORLD_SHADOW) {
-		glGetIntegerv(GL_FRAMEBUFFER_BINDING_EXT, &currentFBO);
+	int error = 0;
+	{
+		RenderToTextureScope scope(tex->fbo, tex->xsize, tex->ysize);
+		error = lua_pcall(L, lua_gettop(L) - 2, 0, 0);
 	}
-
-	glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, tex->fbo);
-
-	glPushAttrib(GL_VIEWPORT_BIT);
-	glViewport(0, 0, tex->xsize, tex->ysize);
-	glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity();
-	glMatrixMode(GL_MODELVIEW);  glPushMatrix(); glLoadIdentity();
-
-	const int error = lua_pcall(L, lua_gettop(L) - 2, 0, 0);
-
-	glMatrixMode(GL_PROJECTION); glPopMatrix();
-	glMatrixMode(GL_MODELVIEW);  glPopMatrix();
-	glPopAttrib();
-
-	glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, currentFBO);
 
 	if (error != 0) {
 		LOG_L(L_ERROR, "gl.RenderToTexture: error(%i) = %s",
@@ -6016,6 +6116,13 @@ int LuaOpenGL::Ortho(lua_State* L)
 	const float _near  = luaL_checknumber(L, 5);
 	const float _far   = luaL_checknumber(L, 6);
 	glOrtho(left, right, bottom, top, _near, _far);
+#if defined(__APPLE__)
+	if (globalRenderingInfo.glContextIsCore) {
+		const float clipControl = (globalRendering != nullptr) ? (globalRendering->supportClipSpaceControl * 1.0f) : 0.0f;
+		CMatrix44f orthoProj = CMatrix44f::ClipOrthoProj(left, right, bottom, top, _near, _far, clipControl);
+		PlatformShaderProfile::SetActive2DProjMatrix(orthoProj);
+	}
+#endif
 	return 0;
 }
 
@@ -7000,18 +7107,27 @@ int LuaOpenGL::CreateList(lua_State* L)
 
 		// Record synchronously into custom display list
 		s_recordingStack.push_back(list);
+		LuaCoreDisplayLists::SetActiveRecordingId(list);
 		LuaCoreDisplayLists::StoreList(list, CoreDisplayList());
 
 		const bool origDrawingEnabled = IsDrawingEnabled(L);
 		SetDrawingEnabled(L, true);
 
-		// Isolate 2D matrix stack during display list recording
+		// Isolate 2D matrix stack and color during display list recording
 		const size_t preListStackSize = s_matrixStack2D.size();
 		s_matrixStack2D.push_back(CMatrix44f::Identity());
 		PlatformShaderProfile::SetActive2DMatrix(CMatrix44f::Identity());
 
+		const auto prevCoreColor = s_coreColor;
+		const bool prevExplicitColor = s_explicitColorSet;
+		s_coreColor = {1.0f, 1.0f, 1.0f, 1.0f};
+		s_explicitColorSet = false;
+
 		// Execute function immediately so all closures/upvalues evaluate in context
 		const int error = lua_pcall(L, (args - 1), 0, 0);
+
+		s_coreColor = prevCoreColor;
+		s_explicitColorSet = prevExplicitColor;
 
 		while (s_matrixStack2D.size() > preListStackSize) {
 			s_matrixStack2D.pop_back();
@@ -7019,6 +7135,7 @@ int LuaOpenGL::CreateList(lua_State* L)
 		PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
 
 		s_recordingStack.pop_back();
+		LuaCoreDisplayLists::SetActiveRecordingId(s_recordingStack.empty() ? 0 : s_recordingStack.back());
 		SetDrawingEnabled(L, origDrawingEnabled);
 
 		if (error != 0) {

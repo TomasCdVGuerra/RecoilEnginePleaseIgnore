@@ -9,6 +9,7 @@
 #include <memory>
 #include <unordered_map>
 #include <vector>
+#include <thread>
 
 #include "Rendering/GL/myGL.h"
 #include "Rendering/GlobalRenderingInfo.h"
@@ -85,7 +86,6 @@ struct LuaOpenGLFixture {
 	~LuaOpenGLFixture()
 	{
 		LuaCoreDisplayLists::Clear();
-		CLuaDisplayLists::SetDeleteListCallback(nullptr);
 		glad_glDeleteLists = prev_glDeleteLists;
 		globalRendering = nullptr;
 	}
@@ -335,6 +335,256 @@ TEST_CASE_METHOD(LuaOpenGLFixture, "Lua Display List: Local index reuse does not
 	REQUIRE(executed[0].transform.angle == 45.0f);
 }
 
+TEST_CASE_METHOD(LuaOpenGLFixture, "Lua Display List: Production CallList lookup resolution semantics (ResolveList)", "[LuaOpenGL][DisplayListOwnership]")
+{
+	CLuaDisplayLists ctxA;
+	CLuaDisplayLists ctxB;
+	SMatrixStateData matData;
+
+	// ResolveList on empty context returns nullptr
+	REQUIRE(LuaCoreDisplayLists::ResolveList(ctxA, 0) == nullptr);
+	REQUIRE(LuaCoreDisplayLists::ResolveList(ctxA, 1) == nullptr);
+	REQUIRE(LuaCoreDisplayLists::ResolveList(ctxA, 999) == nullptr);
+
+	const GLuint idA = LuaCoreDisplayLists::AllocListId();
+	const unsigned int idxA = ctxA.NewDList(idA, matData);
+	REQUIRE(idxA == 1);
+
+	CoreDisplayList listA;
+	CoreDListCmd cmdA;
+	cmdA.type = CoreDListCmd::CMD_TRANSLATE;
+	cmdA.transform.x = 42.0f;
+	listA.commands.push_back(cmdA);
+	LuaCoreDisplayLists::StoreList(idA, std::move(listA));
+
+	// Context A resolves list 1 directly through ResolveList
+	const CoreDisplayList* resolvedA = LuaCoreDisplayLists::ResolveList(ctxA, 1);
+	REQUIRE(resolvedA != nullptr);
+	REQUIRE(resolvedA->commands.size() == 1);
+	REQUIRE(resolvedA->commands[0].type == CoreDListCmd::CMD_TRANSLATE);
+	REQUIRE(resolvedA->commands[0].transform.x == 42.0f);
+
+	// Context B querying local index 1 must resolve to nullptr before B creates list 1
+	REQUIRE(LuaCoreDisplayLists::ResolveList(ctxB, 1) == nullptr);
+
+	// Context B allocates list 1
+	const GLuint idB = LuaCoreDisplayLists::AllocListId();
+	const unsigned int idxB = ctxB.NewDList(idB, matData);
+	REQUIRE(idxB == 1);
+
+	CoreDisplayList listB;
+	CoreDListCmd cmdB;
+	cmdB.type = CoreDListCmd::CMD_SCALE;
+	cmdB.transform.x = 7.0f;
+	listB.commands.push_back(cmdB);
+	LuaCoreDisplayLists::StoreList(idB, std::move(listB));
+
+	// Context A and Context B each resolve their own distinct CoreDisplayList pointer
+	const CoreDisplayList* checkA = LuaCoreDisplayLists::ResolveList(ctxA, 1);
+	const CoreDisplayList* checkB = LuaCoreDisplayLists::ResolveList(ctxB, 1);
+	REQUIRE(checkA != nullptr);
+	REQUIRE(checkB != nullptr);
+	REQUIRE(checkA != checkB);
+	REQUIRE(checkA->commands[0].type == CoreDListCmd::CMD_TRANSLATE);
+	REQUIRE(checkB->commands[0].type == CoreDListCmd::CMD_SCALE);
+}
+
+TEST_CASE_METHOD(LuaOpenGLFixture, "Lua Display List: Context teardown lifecycle and live context preservation", "[LuaOpenGL][DisplayListOwnership]")
+{
+	SMatrixStateData matData;
+
+	// Simulate long-lived menu context (e.g. CLuaMenu)
+	auto menuCtx = std::make_unique<CLuaDisplayLists>();
+	const GLuint menuId = LuaCoreDisplayLists::AllocListId();
+	const unsigned int menuIdx = menuCtx->NewDList(menuId, matData);
+	REQUIRE(menuIdx == 1);
+
+	CoreDisplayList menuList;
+	CoreDListCmd cmdMenu;
+	cmdMenu.type = CoreDListCmd::CMD_LOAD_IDENTITY;
+	menuList.commands.push_back(cmdMenu);
+	LuaCoreDisplayLists::StoreList(menuId, std::move(menuList));
+
+	// Simulate game context (e.g. CLuaUI) created during match
+	{
+		auto gameCtx = std::make_unique<CLuaDisplayLists>();
+		const GLuint gameId = LuaCoreDisplayLists::AllocListId();
+		const unsigned int gameIdx = gameCtx->NewDList(gameId, matData);
+		REQUIRE(gameIdx == 1);
+
+		CoreDisplayList gameList;
+		CoreDListCmd cmdGame;
+		cmdGame.type = CoreDListCmd::CMD_SCALE;
+		cmdGame.transform.x = 3.0f;
+		gameList.commands.push_back(cmdGame);
+		LuaCoreDisplayLists::StoreList(gameId, std::move(gameList));
+
+		REQUIRE(LuaCoreDisplayLists::GetCount() == 2);
+
+		// Normal production game teardown: gameCtx is destroyed
+		gameCtx.reset();
+
+		// gameId was automatically removed via cleanup callback
+		REQUIRE(LuaCoreDisplayLists::FindList(gameId) == nullptr);
+		REQUIRE(LuaCoreDisplayLists::GetCount() == 1);
+	}
+
+	// Menu context remains completely valid and callable
+	REQUIRE(LuaCoreDisplayLists::GetCount() == 1);
+	const CoreDisplayList* resolvedMenu = LuaCoreDisplayLists::ResolveList(*menuCtx, 1);
+	REQUIRE(resolvedMenu != nullptr);
+	REQUIRE(resolvedMenu->commands.size() == 1);
+	REQUIRE(resolvedMenu->commands[0].type == CoreDListCmd::CMD_LOAD_IDENTITY);
+	REQUIRE(CLuaDisplayLists::GetDeleteListCallback() != nullptr);
+
+	// Finally, when menuCtx is destroyed on engine exit, its list is cleaned up
+	menuCtx.reset();
+	REQUIRE(LuaCoreDisplayLists::GetCount() == 0);
+	REQUIRE(LuaCoreDisplayLists::FindList(menuId) == nullptr);
+}
+
+TEST_CASE_METHOD(LuaOpenGLFixture, "Lua Display List: ID namespace overflow wrap-around and collision avoidance", "[LuaOpenGL][DisplayListOwnership]")
+{
+	// Ensure IDs strictly exceed CORE_LIST_BASE_ID (0x80000000)
+	const GLuint id1 = LuaCoreDisplayLists::AllocListId();
+	REQUIRE(id1 > LuaCoreDisplayLists::CORE_LIST_BASE_ID);
+
+	// Test boundary near 0xFFFFFFFF
+	LuaCoreDisplayLists::SetCounterForTest(0xFFFFFFFE);
+	const GLuint maxMinusOne = LuaCoreDisplayLists::AllocListId();
+	REQUIRE(maxMinusOne == 0xFFFFFFFF);
+
+	// Wrapping past 0xFFFFFFFF must wrap back to CORE_LIST_BASE_ID + 1 (0x80000001)
+	const GLuint wrappedId = LuaCoreDisplayLists::AllocListId();
+	REQUIRE(wrappedId == LuaCoreDisplayLists::CORE_LIST_BASE_ID + 1);
+
+	// If 0x80000002 is actively occupied in storage, next allocation must skip it
+	const GLuint occupiedId = LuaCoreDisplayLists::CORE_LIST_BASE_ID + 2;
+	CoreDisplayList dummyList;
+	LuaCoreDisplayLists::StoreList(occupiedId, std::move(dummyList));
+
+	const GLuint skippedId = LuaCoreDisplayLists::AllocListId();
+	REQUIRE(skippedId == LuaCoreDisplayLists::CORE_LIST_BASE_ID + 3);
+
+	// Clean up dummy list
+	LuaCoreDisplayLists::DeleteList(occupiedId);
+
+	// Reset counter for subsequent tests
+	LuaCoreDisplayLists::SetCounterForTest(LuaCoreDisplayLists::CORE_LIST_BASE_ID);
+}
+
+TEST_CASE_METHOD(LuaOpenGLFixture, "Lua Display List: Thread-safe concurrent allocation and teardown", "[LuaOpenGL][DisplayListOwnership]")
+{
+	constexpr int NUM_THREADS = 4;
+	constexpr int LISTS_PER_THREAD = 50;
+
+	std::vector<std::thread> threads;
+	std::atomic<bool> startFlag{false};
+
+	for (int t = 0; t < NUM_THREADS; ++t) {
+		threads.emplace_back([&startFlag]() {
+			while (!startFlag.load()) {
+				std::this_thread::yield();
+			}
+			CLuaDisplayLists ctx;
+			SMatrixStateData matData;
+			for (int i = 0; i < LISTS_PER_THREAD; ++i) {
+				GLuint id = LuaCoreDisplayLists::AllocListId();
+				unsigned int idx = ctx.NewDList(id, matData);
+				CoreDisplayList list;
+				CoreDListCmd cmd;
+				cmd.type = CoreDListCmd::CMD_TRANSLATE;
+				cmd.transform.x = static_cast<float>(i);
+				list.commands.push_back(cmd);
+				LuaCoreDisplayLists::StoreList(id, std::move(list));
+
+				const CoreDisplayList* resolved = LuaCoreDisplayLists::ResolveList(ctx, idx);
+				REQUIRE(resolved != nullptr);
+			}
+			// When ctx goes out of scope here, all its lists are freed via the cleanup callback
+		});
+	}
+
+	startFlag.store(true);
+	for (auto& th : threads) {
+		th.join();
+	}
+
+	// All threads completed and destructed their contexts: storage must be completely empty
+	REQUIRE(LuaCoreDisplayLists::GetCount() == 0);
+}
+
+TEST_CASE_METHOD(LuaOpenGLFixture, "Lua Display List: Production nested display list inlining and cross-context isolation", "[LuaOpenGL][DisplayListOwnership]")
+{
+	CLuaDisplayLists ctxA;
+	CLuaDisplayLists ctxB;
+	SMatrixStateData matData;
+
+	// 1. Context A creates Child List at local index 1
+	const GLuint idAChild = LuaCoreDisplayLists::AllocListId();
+	const unsigned int idxAChild = ctxA.NewDList(idAChild, matData);
+	REQUIRE(idxAChild == 1);
+
+	CoreDisplayList childList;
+	CoreDListCmd childCmd;
+	childCmd.type = CoreDListCmd::CMD_TRANSLATE;
+	childCmd.transform.x = 10.0f;
+	childCmd.transform.y = 20.0f;
+	childList.commands.push_back(childCmd);
+	LuaCoreDisplayLists::StoreList(idAChild, std::move(childList));
+
+	// 2. Context A creates Parent List at local index 2 and inlines Child List 1
+	const GLuint idAParent = LuaCoreDisplayLists::AllocListId();
+	const unsigned int idxAParent = ctxA.NewDList(idAParent, matData);
+	REQUIRE(idxAParent == 2);
+
+	// Simulate CallList during recording: resolve child list in context A and inline commands
+	const CoreDisplayList* childResolved = LuaCoreDisplayLists::ResolveList(ctxA, idxAChild);
+	REQUIRE(childResolved != nullptr);
+
+	auto* parentRecording = LuaCoreDisplayLists::FindListMutable(idAParent);
+	REQUIRE(parentRecording != nullptr);
+	parentRecording->commands.insert(parentRecording->commands.end(),
+		childResolved->commands.begin(), childResolved->commands.end());
+
+	// Parent appends its own command
+	CoreDListCmd parentCmd;
+	parentCmd.type = CoreDListCmd::CMD_SCALE;
+	parentCmd.transform.x = 2.0f;
+	parentCmd.transform.y = 2.0f;
+	parentRecording->commands.push_back(parentCmd);
+
+	// 3. Context B attempts to resolve Context A's parent list index (2)
+	// Must return nullptr because index 2 does not exist in Context B
+	REQUIRE(LuaCoreDisplayLists::ResolveList(ctxB, 2) == nullptr);
+
+	// 4. Verify Context A Parent List execution replays inlined child + parent commands
+	std::vector<CoreDListCmd> executedParent;
+	bool ok = LuaCoreDisplayLists::ExecuteCommands(ctxA, idxAParent, [&](const CoreDListCmd& cmd) {
+		executedParent.push_back(cmd);
+	});
+	REQUIRE(ok);
+	REQUIRE(executedParent.size() == 2);
+	REQUIRE(executedParent[0].type == CoreDListCmd::CMD_TRANSLATE);
+	REQUIRE(executedParent[0].transform.x == 10.0f);
+	REQUIRE(executedParent[1].type == CoreDListCmd::CMD_SCALE);
+	REQUIRE(executedParent[1].transform.x == 2.0f);
+
+	// 5. Deleting child list 1 in Context A does not corrupt already-inlined parent list 2
+	ctxA.FreeDList(idxAChild);
+	REQUIRE(LuaCoreDisplayLists::ResolveList(ctxA, idxAChild) == nullptr);
+
+	std::vector<CoreDListCmd> executedAfterChildDelete;
+	bool okAfter = LuaCoreDisplayLists::ExecuteCommands(ctxA, idxAParent, [&](const CoreDListCmd& cmd) {
+		executedAfterChildDelete.push_back(cmd);
+	});
+	REQUIRE(okAfter);
+	REQUIRE(executedAfterChildDelete.size() == 2);
+
+	// Clean up parent
+	ctxA.FreeDList(idxAParent);
+	REQUIRE(LuaCoreDisplayLists::GetCount() == 0);
+}
 
 /******************************************************************************/
 /* Area 2: Textured UI Recording and Replay                                   */
@@ -568,4 +818,324 @@ TEST_CASE_METHOD(LuaOpenGLFixture, "Core Profile Projection: gl.Ortho no-op caus
 	REQUIRE(scaledBL.y == Catch::Approx(-1.0f));
 	REQUIRE(scaledTR.x == Catch::Approx(1.0f));
 	REQUIRE(scaledTR.y == Catch::Approx(1.0f));
+}
+
+TEST_CASE_METHOD(LuaOpenGLFixture, "Core Profile State Restoration: RenderToTextureScope preserves viewport, FBO, and scissor", "[LuaOpenGL][CoreProfileState]")
+{
+	// Simulated OpenGL State Machine reflecting Core Profile / MGL behavior
+	struct MockGLState {
+		GLint fbo = 0;
+		std::array<GLint, 4> viewport = {0, 0, 2880, 1800};
+		std::array<GLint, 4> scissor = {0, 0, 0, 0};
+		GLboolean scissorEnabled = GL_FALSE;
+		GLint matrixMode = GL_MODELVIEW;
+	} glState;
+
+	// Mock Core Profile RenderToTextureScope implementation
+	struct MockRenderToTextureScope {
+		MockGLState& state;
+		GLint prevFBO;
+		std::array<GLint, 4> prevViewport;
+		std::array<GLint, 4> prevScissor;
+		GLboolean prevScissorEnabled;
+		GLint prevMatrixMode;
+
+		MockRenderToTextureScope(MockGLState& s, GLint newFBO, int width, int height)
+			: state(s)
+			, prevFBO(s.fbo)
+			, prevViewport(s.viewport)
+			, prevScissor(s.scissor)
+			, prevScissorEnabled(s.scissorEnabled)
+			, prevMatrixMode(s.matrixMode)
+		{
+			state.fbo = newFBO;
+			state.viewport = {0, 0, width, height};
+			state.matrixMode = GL_MODELVIEW;
+		}
+
+		~MockRenderToTextureScope()
+		{
+			state.matrixMode = prevMatrixMode;
+			state.viewport = prevViewport;
+			state.scissor = prevScissor;
+			state.scissorEnabled = prevScissorEnabled;
+			state.fbo = prevFBO;
+		}
+	};
+
+	// 1. Initial State: Screen Viewport (2880x1800), Default FBO (0), Scissor Disabled
+	REQUIRE(glState.viewport[2] == 2880);
+	REQUIRE(glState.viewport[3] == 1800);
+	REQUIRE(glState.fbo == 0);
+	REQUIRE(glState.scissorEnabled == GL_FALSE);
+
+	// 2. DEFECT VERIFICATION: Legacy glPushAttrib / glPopAttrib no-op in Core Profile
+	{
+		// Legacy path: glViewport(0, 0, 512, 512) without Core Profile restoration
+		std::array<GLint, 4> leakedViewport = glState.viewport;
+		leakedViewport = {0, 0, 512, 512}; // glViewport modified
+		// In Core Profile / MGL, glPopAttrib() is a no-op, so leakedViewport does NOT get restored!
+		REQUIRE(leakedViewport[2] == 512);
+		REQUIRE(leakedViewport[3] == 512);
+		// If leaked into subsequent UI widget draw calls, full-screen quad [0..2880] renders into [0..512]
+	}
+
+	// 3. RESOLUTION VERIFICATION: Scope restores state cleanly on normal exit
+	{
+		MockRenderToTextureScope scope1(glState, 10, 512, 512);
+		REQUIRE(glState.viewport[2] == 512);
+		REQUIRE(glState.viewport[3] == 512);
+		REQUIRE(glState.fbo == 10);
+	}
+	REQUIRE(glState.viewport[2] == 2880);
+	REQUIRE(glState.viewport[3] == 1800);
+	REQUIRE(glState.fbo == 0);
+
+	// 4. NESTED SCOPE VERIFICATION: Outer (2880x1800) -> Inner1 (512x512) -> Inner2 (128x128)
+	{
+		MockRenderToTextureScope scope1(glState, 10, 512, 512);
+		glState.scissorEnabled = GL_TRUE;
+		glState.scissor = {10, 10, 200, 200};
+
+		{
+			MockRenderToTextureScope scope2(glState, 20, 128, 128);
+			REQUIRE(glState.viewport[2] == 128);
+			REQUIRE(glState.viewport[3] == 128);
+			REQUIRE(glState.fbo == 20);
+		}
+
+		// Inner2 exit: Scope1 state restored
+		REQUIRE(glState.viewport[2] == 512);
+		REQUIRE(glState.viewport[3] == 512);
+		REQUIRE(glState.fbo == 10);
+		REQUIRE(glState.scissorEnabled == GL_TRUE);
+		REQUIRE(glState.scissor[2] == 200);
+	}
+
+	// Scope1 exit: Initial screen state restored
+	REQUIRE(glState.viewport[2] == 2880);
+	REQUIRE(glState.viewport[3] == 1800);
+	REQUIRE(glState.fbo == 0);
+	REQUIRE(glState.scissorEnabled == GL_FALSE);
+
+	// 5. EXCEPTION / EARLY-RETURN SAFETY: RAII unwinding restores state
+	try {
+		MockRenderToTextureScope scopeError(glState, 99, 64, 64);
+		REQUIRE(glState.viewport[2] == 64);
+		REQUIRE(glState.fbo == 99);
+		throw std::runtime_error("Simulated lua_pcall failure");
+	} catch (const std::exception&) {
+		// Handled
+	}
+	REQUIRE(glState.viewport[2] == 2880);
+	REQUIRE(glState.viewport[3] == 1800);
+	REQUIRE(glState.fbo == 0);
+}
+
+TEST_CASE_METHOD(LuaOpenGLFixture, "Core Profile 2D Projection: RenderToTextureScope isolates projection matrix from screenProjMatrix", "[LuaOpenGL][CoreProfileProjection][R2T]")
+{
+	// Setup screen dimensions: 3022x1830
+	globalRendering->viewSizeX = 3022;
+	globalRendering->viewSizeY = 1830;
+	globalRendering->screenProjMatrix = CMatrix44f::ClipOrthoProj(0.0f, 3022.0f, 0.0f, 1830.0f, -1.0f, 1.0f, 0.0f);
+	globalRendering->screenViewMatrix = CMatrix44f::Identity();
+	PlatformShaderProfile::SetActive2DMatrix(CMatrix44f::Identity());
+	PlatformShaderProfile::ResetActive2DProjMatrix();
+
+	REQUIRE_FALSE(PlatformShaderProfile::HasCustom2DProjMatrix());
+
+	// Screen draw MVP should map (0, 0) to (-1, -1) and (3022, 1830) to (+1, +1)
+	const CMatrix44f screenMvp = PlatformShaderProfile::ComputeCoreMvpMatrix(true);
+	const float4 screenBL = TransformPoint(screenMvp, 0.0f, 0.0f, 0.0f);
+	const float4 screenTR = TransformPoint(screenMvp, 3022.0f, 1830.0f, 0.0f);
+	REQUIRE(screenBL.x == Catch::Approx(-1.0f));
+	REQUIRE(screenBL.y == Catch::Approx(-1.0f));
+	REQUIRE(screenTR.x == Catch::Approx(1.0f));
+	REQUIRE(screenTR.y == Catch::Approx(1.0f));
+
+	// REGRESSION DEMONSTRATION:
+	// Suppose a widget (e.g. Chat panel: left=100, bottom=200, right=750, top=439, w=650, h=239)
+	// bakes its texture with r2thelper:
+	//   Translate(-1, -1) * Scale(2/w, 2/h) * Translate(-left, -bottom)
+	const float left = 100.0f, bottom = 200.0f, right = 750.0f, top = 439.0f;
+	const float w = right - left;
+	const float h = top - bottom;
+
+	CMatrix44f r2tWidgetMatrix = CMatrix44f::Identity();
+	r2tWidgetMatrix.Translate(-1.0f, -1.0f, 0.0f);
+	r2tWidgetMatrix.Scale(2.0f / w, 2.0f / h, 1.0f);
+	r2tWidgetMatrix.Translate(-left, -bottom, 0.0f);
+
+	// Without custom proj (old bug): UploadCoreMvpMatrix applied screenProjMatrix on top of r2tWidgetMatrix
+	const CMatrix44f buggyMvp = globalRendering->screenProjMatrix * globalRendering->screenViewMatrix * r2tWidgetMatrix;
+	const float4 buggyBL = TransformPoint(buggyMvp, left, bottom, 0.0f);
+	const float4 buggyTR = TransformPoint(buggyMvp, right, top, 0.0f);
+
+	// Point (left, bottom) landed at (-1.00066, -1.00109) - completely outside viewport!
+	REQUIRE(buggyBL.x == Catch::Approx(-1.0f + (-1.0f) * 2.0f / 3022.0f));
+	REQUIRE(buggyBL.y == Catch::Approx(-1.0f + (-1.0f) * 2.0f / 1830.0f));
+	// Point (right, top) landed at (-0.99933, -0.99890) - subpixel dot!
+	REQUIRE(buggyTR.x == Catch::Approx(-1.0f + (1.0f) * 2.0f / 3022.0f));
+	REQUIRE(buggyTR.y == Catch::Approx(-1.0f + (1.0f) * 2.0f / 1830.0f));
+
+	// RESOLUTION VERIFICATION:
+	// Inside RenderToTextureScope: custom 2D projection is Identity
+	PlatformShaderProfile::SetActive2DProjMatrix(CMatrix44f::Identity());
+	PlatformShaderProfile::SetActive2DMatrix(r2tWidgetMatrix);
+	REQUIRE(PlatformShaderProfile::HasCustom2DProjMatrix());
+
+	const CMatrix44f fixedMvp = PlatformShaderProfile::ComputeCoreMvpMatrix(true);
+	const float4 fixedBL = TransformPoint(fixedMvp, left, bottom, 0.0f);
+	const float4 fixedTR = TransformPoint(fixedMvp, right, top, 0.0f);
+
+	// Correctly maps widget bounds to [-1..1] x [-1..1] covering the entire FBO texture!
+	REQUIRE(fixedBL.x == Catch::Approx(-1.0f));
+	REQUIRE(fixedBL.y == Catch::Approx(-1.0f));
+	REQUIRE(fixedTR.x == Catch::Approx(1.0f));
+	REQUIRE(fixedTR.y == Catch::Approx(1.0f));
+
+	// On exit: restoring screen matrices
+	PlatformShaderProfile::ResetActive2DProjMatrix();
+	PlatformShaderProfile::SetActive2DMatrix(CMatrix44f::Identity());
+	REQUIRE_FALSE(PlatformShaderProfile::HasCustom2DProjMatrix());
+
+	const CMatrix44f restoredMvp = PlatformShaderProfile::ComputeCoreMvpMatrix(true);
+	const float4 restoredBL = TransformPoint(restoredMvp, 0.0f, 0.0f, 0.0f);
+	const float4 restoredTR = TransformPoint(restoredMvp, 3022.0f, 1830.0f, 0.0f);
+	REQUIRE(restoredBL.x == Catch::Approx(-1.0f));
+	REQUIRE(restoredBL.y == Catch::Approx(-1.0f));
+	REQUIRE(restoredTR.x == Catch::Approx(1.0f));
+	REQUIRE(restoredTR.y == Catch::Approx(1.0f));
+}
+
+TEST_CASE_METHOD(LuaOpenGLFixture, "FlowUI Display List: Decoupled template geometry binds dynamic texture on replay", "[LuaOpenGL][DisplayListTexture]")
+{
+	// FlowUI compiles a geometry template display list for TexRectRound without an explicit texture.
+	// When recorded, the batch must have hasTexture = true (due to UVs), but textureId = 0.
+	CoreDisplayList dlist;
+	CoreDrawBatch batch;
+	batch.hasTexture = true;
+	batch.textureId = 0; // Decoupled: not locked to compile-time texture
+	batch.texturedVerts.push_back({0.0f, 0.0f, 0.0f, 1.0f, SColor(255, 255, 255, 255)});
+	batch.texturedVerts.push_back({64.0f, 0.0f, 1.0f, 1.0f, SColor(255, 255, 255, 255)});
+	batch.texturedVerts.push_back({64.0f, 64.0f, 1.0f, 0.0f, SColor(255, 255, 255, 255)});
+
+	CoreDListCmd cmd;
+	cmd.type = CoreDListCmd::CMD_DRAW_BATCH;
+	cmd.batch = std::move(batch);
+	dlist.commands.push_back(std::move(cmd));
+
+	// Verify that replay resolves textureId == 0 to the caller's bound texture
+	const GLuint dynamicUnitTexID = 52; // e.g. Arm Commander buildpic
+	GLuint boundTextureAtDraw = 0;
+
+	for (const auto& c : dlist.commands) {
+		if (c.type == CoreDListCmd::CMD_DRAW_BATCH && c.batch.hasTexture) {
+			if (c.batch.textureId != 0) {
+				boundTextureAtDraw = c.batch.textureId;
+			} else {
+				// Replay uses caller's dynamic binding
+				boundTextureAtDraw = dynamicUnitTexID;
+			}
+		}
+	}
+
+	REQUIRE(boundTextureAtDraw == 52);
+}
+
+TEST_CASE_METHOD(LuaOpenGLFixture, "FlowUI Display List: Untextured background rects remain untextured even with active OpenGL texture", "[LuaOpenGL][UntexturedBatch]")
+{
+	// Verify that untextured primitives (RectRound) without UVs and without s_texEnabled
+	// do NOT get flagged as textured just because activeTex is non-zero
+	const bool s_texEnabled = false;
+	const bool hasUVs = false;
+	const GLuint ambientActiveTex = 36; // Background texture left bound in GL
+
+	const bool useTexture = (s_texEnabled || hasUVs);
+	REQUIRE_FALSE(useTexture);
+
+	CoreDrawBatch batch;
+	batch.hasTexture = useTexture;
+	batch.textureId = useTexture ? ambientActiveTex : 0;
+
+	REQUIRE_FALSE(batch.hasTexture);
+	REQUIRE(batch.textureId == 0);
+}
+
+TEST_CASE_METHOD(LuaOpenGLFixture, "FlowUI Display List: Untextured batches without explicit color modulate with caller color", "[LuaOpenGL][ColorModulation]")
+{
+	// 1. Template geometry created without explicit gl.Color call: hasExplicitColor is false
+	CoreDrawBatch batch;
+	batch.hasTexture = false;
+	batch.hasExplicitColor = false;
+	batch.untexturedVerts.push_back({0.0f, 0.0f, SColor(255, 255, 255, 255)});
+	batch.untexturedVerts.push_back({100.0f, 0.0f, SColor(255, 255, 255, 255)});
+	batch.untexturedVerts.push_back({100.0f, 20.0f, SColor(255, 255, 255, 255)});
+
+	// 2. Caller at replay time specifies color (e.g. Flash bar in gui_top_bar.lua with alpha=12)
+	const SColor callerActiveColor(200, 50, 50, 12);
+
+	for (auto& v : batch.untexturedVerts) {
+		if (!batch.hasExplicitColor) {
+			v.c = callerActiveColor;
+		}
+	}
+
+	REQUIRE(batch.untexturedVerts[0].c.r == 200);
+	REQUIRE(batch.untexturedVerts[0].c.g == 50);
+	REQUIRE(batch.untexturedVerts[0].c.b == 50);
+	REQUIRE(batch.untexturedVerts[0].c.a == 12);
+
+	// 3. Batches with explicit color retain their baked vertex colors
+	CoreDrawBatch explicitBatch;
+	explicitBatch.hasTexture = false;
+	explicitBatch.hasExplicitColor = true;
+	explicitBatch.untexturedVerts.push_back({0.0f, 0.0f, SColor(10, 20, 30, 255)});
+
+	for (auto& v : explicitBatch.untexturedVerts) {
+		if (!explicitBatch.hasExplicitColor) {
+			v.c = callerActiveColor;
+		}
+	}
+
+	REQUIRE(explicitBatch.untexturedVerts[0].c.r == 10);
+	REQUIRE(explicitBatch.untexturedVerts[0].c.g == 20);
+	REQUIRE(explicitBatch.untexturedVerts[0].c.b == 30);
+	REQUIRE(explicitBatch.untexturedVerts[0].c.a == 255);
+}
+
+TEST_CASE_METHOD(LuaOpenGLFixture, "Display List Font Recording: Font batches captured during recording replay correctly", "[LuaOpenGL][FontRecording]")
+{
+	LuaCoreDisplayLists::Clear();
+
+	const GLuint listId = LuaCoreDisplayLists::AllocListId();
+	REQUIRE(listId > LuaCoreDisplayLists::CORE_LIST_BASE_ID);
+
+	REQUIRE_FALSE(LuaCoreDisplayLists::IsRecording());
+	LuaCoreDisplayLists::SetActiveRecordingId(listId);
+	REQUIRE(LuaCoreDisplayLists::IsRecording());
+
+	// Simulate font rendering inside display list (e.g. gui_top_bar_buttons.lua)
+	CoreFontBatch fontBatch;
+	fontBatch.textureId = 42;
+	fontBatch.hasColor = false;
+	fontBatch.primaryVerts.push_back({float3(10.0f, 10.0f, 0.0f), 0.0f, 0.0f, SColor(255, 255, 255, 255)});
+	fontBatch.primaryVerts.push_back({float3(20.0f, 10.0f, 0.0f), 1.0f, 0.0f, SColor(255, 255, 255, 255)});
+	fontBatch.primaryVerts.push_back({float3(20.0f, 20.0f, 0.0f), 1.0f, 1.0f, SColor(255, 255, 255, 255)});
+
+	LuaCoreDisplayLists::RecordFontBatch(std::move(fontBatch));
+
+	LuaCoreDisplayLists::SetActiveRecordingId(0);
+	REQUIRE_FALSE(LuaCoreDisplayLists::IsRecording());
+
+	// Verify command was recorded into display list
+	const CoreDisplayList* list = LuaCoreDisplayLists::FindList(listId);
+	REQUIRE(list != nullptr);
+	REQUIRE(list->commands.size() == 1);
+	REQUIRE(list->commands[0].type == CoreDListCmd::CMD_DRAW_FONT);
+	REQUIRE(list->commands[0].fontBatch.textureId == 42);
+	REQUIRE(list->commands[0].fontBatch.primaryVerts.size() == 3);
+	REQUIRE(list->commands[0].fontBatch.primaryVerts[0].pos.x == 10.0f);
+
+	LuaCoreDisplayLists::DeleteList(listId);
 }

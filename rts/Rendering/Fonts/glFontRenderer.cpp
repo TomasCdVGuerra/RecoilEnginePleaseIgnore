@@ -5,6 +5,7 @@
 #include "Rendering/GlobalRenderingInfo.h"
 #include "Rendering/GL/RenderBuffers.h"
 #include "Rendering/Shaders/Shader.h"
+#include "Lua/LuaCoreDisplayLists.h"
 #include "System/Log/ILog.h"
 #include "System/SafeUtil.h"
 
@@ -178,7 +179,7 @@ CglShaderFontRenderer::CglShaderFontRenderer()
 			static bool logged = false;
 			if (!logged)
 			{
-				LOG_L(L_WARNING, "Normalizing GLSL shader header for macOS/MGL Core-profile context");
+				LOG_L(L_DEBUG, "Normalizing GLSL shader header for macOS/MGL Core-profile context");
 				logged = true;
 			}
 		}
@@ -248,8 +249,74 @@ void CglShaderFontRenderer::AddQuadTrianglesOB(VA_TYPE_TC &&tl, VA_TYPE_TC &&tr,
 void CglShaderFontRenderer::DrawTraingleElements()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+#if defined(__APPLE__)
+	if (LuaCoreDisplayLists::IsRecording()) {
+		CoreFontBatch fontBatch;
+		GLint boundTex = 0;
+		if (glGetIntegerv != nullptr) {
+			glGetIntegerv(GL_TEXTURE_BINDING_2D, &boundTex);
+		}
+		fontBatch.textureId = static_cast<GLuint>(boundTex);
+		fontBatch.hasColor = (fontShaderColor && currProgID == fontShaderColor->GetObjID());
+		fontBatch.matrix = PlatformShaderProfile::GetActive2DMatrix();
+
+		outlineBufferTC.ExtractPendingTriangles(fontBatch.outlineVerts);
+		primaryBufferTC.ExtractPendingTriangles(fontBatch.primaryVerts);
+
+		outlineBufferTC.DropCurrent();
+		primaryBufferTC.DropCurrent();
+
+		if (!fontBatch.outlineVerts.empty() || !fontBatch.primaryVerts.empty()) {
+			LuaCoreDisplayLists::RecordFontBatch(std::move(fontBatch));
+		}
+		return;
+	}
+#endif
 	outlineBufferTC.DrawElements(GL_TRIANGLES);
 	primaryBufferTC.DrawElements(GL_TRIANGLES);
+}
+
+void CglShaderFontRenderer::DrawFontBatch(const CoreFontBatch& batch, const CMatrix44f& active2DMatrix)
+{
+	if (batch.outlineVerts.empty() && batch.primaryVerts.empty())
+		return;
+
+	glDisable(GL_DEPTH_TEST);
+	glDepthMask(GL_FALSE);
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, batch.textureId);
+
+	PlatformShaderProfile::SetActive2DMatrix(active2DMatrix);
+
+	Shader::IProgramObject* sh = batch.hasColor ? fontShaderColor.get() : fontShader.get();
+	if (sh == nullptr || !sh->IsValid())
+		return;
+
+	sh->Enable();
+	sh->SetUniform("tex", 0);
+	PlatformShaderProfile::UploadCoreMvpMatrix(sh, true);
+
+	auto& rb = RenderBuffer::GetTypedRenderBuffer<VA_TYPE_TC>();
+	rb.AssertSubmission();
+
+	if (!batch.outlineVerts.empty()) {
+		for (size_t i = 0; i + 2 < batch.outlineVerts.size(); i += 3) {
+			rb.AddTriangle(batch.outlineVerts[i + 0], batch.outlineVerts[i + 1], batch.outlineVerts[i + 2]);
+		}
+		rb.DrawElements(GL_TRIANGLES);
+	}
+
+	if (!batch.primaryVerts.empty()) {
+		for (size_t i = 0; i + 2 < batch.primaryVerts.size(); i += 3) {
+			rb.AddTriangle(batch.primaryVerts[i + 0], batch.primaryVerts[i + 1], batch.primaryVerts[i + 2]);
+		}
+		rb.DrawElements(GL_TRIANGLES);
+	}
+
+	sh->Disable();
 }
 
 void CglShaderFontRenderer::HandleTextureUpdate(CFontTexture &fnt, bool onlyUpload)
@@ -279,13 +346,26 @@ void CglShaderFontRenderer::PushGLState(const CglFont &fnt)
 	if (!PlatformShaderProfile::RequiresCoreShaderHeader())
 		glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT);
 
-	glDisable(GL_DEPTH_TEST);
+	const bool is2D = !fnt.IsWorldPrint();
+	if (is2D)
+	{
+		glDisable(GL_DEPTH_TEST);
+	}
+	else
+	{
+		glEnable(GL_DEPTH_TEST);
+		glDepthFunc(GL_LEQUAL);
+		glEnable(GL_POLYGON_OFFSET_FILL);
+		glPolygonOffset(-1.0f, -1.0f);
+	}
+
 	glDepthMask(GL_FALSE);
 	glDisable(GL_ALPHA_TEST); // just in case
 	glEnable(GL_BLEND);
 	if (!userDefinedBlending)
 		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
+	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, fnt.GetTexture());
 
 	glGetIntegerv(GL_CURRENT_PROGRAM, &currProgID);
@@ -294,19 +374,20 @@ void CglShaderFontRenderer::PushGLState(const CglFont &fnt)
 	{
 		fontShaderColor->Enable();
 		if (PlatformShaderProfile::RequiresCoreShaderHeader())
-			PlatformShaderProfile::UploadCoreMvpMatrix(fontShaderColor.get(), true);
+			PlatformShaderProfile::UploadCoreMvpMatrix(fontShaderColor.get(), is2D);
 	}
 	else
 	{
 		fontShader->Enable();
 		if (PlatformShaderProfile::RequiresCoreShaderHeader())
-			PlatformShaderProfile::UploadCoreMvpMatrix(fontShader.get(), true);
+			PlatformShaderProfile::UploadCoreMvpMatrix(fontShader.get(), is2D);
 	}
 }
 
 void CglShaderFontRenderer::PopGLState(const CglFont &fnt)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+	const bool is2D = !fnt.IsWorldPrint();
 	if (fnt.HasColor())
 		fontShaderColor->Disable();
 	else
@@ -315,7 +396,14 @@ void CglShaderFontRenderer::PopGLState(const CglFont &fnt)
 	if (currProgID > 0)
 		glUseProgram(currProgID);
 
+	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, 0);
+
+	if (!is2D)
+	{
+		glDisable(GL_POLYGON_OFFSET_FILL);
+		glPolygonOffset(0.0f, 0.0f);
+	}
 
 	if (!PlatformShaderProfile::RequiresCoreShaderHeader())
 		glPopAttrib();
@@ -451,12 +539,14 @@ void CglNoShaderFontRenderer::PushGLState(const CglFont &fnt)
 	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 	glEnableClientState(GL_COLOR_ARRAY);
 
+	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, fnt.GetTexture());
 }
 
 void CglNoShaderFontRenderer::PopGLState(const CglFont &fnt)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, 0);
 
 	glDisableClientState(GL_VERTEX_ARRAY);
