@@ -11,6 +11,8 @@
 #include "System/GlobalConfig.h"
 
 #include "System/Misc/TracyDefs.h"
+#include "Rendering/GlobalRendering.h"
+#include <SDL_keycode.h>
 
 CEventHandler eventHandler;
 
@@ -718,7 +720,47 @@ DRAW_CALLIN(UnitsPostDeferred)
 DRAW_CALLIN(FeaturesPostDeferred)
 DRAW_CALLIN(ScreenEffects)
 DRAW_CALLIN(ScreenPost)
-DRAW_CALLIN(Screen)
+
+void CEventHandler::DrawScreen()
+{
+	ZoneScoped;
+	if (listDrawScreen.empty())
+		return;
+
+	LuaOpenGL::EnableDrawScreen();
+
+	static int s_leakLogCount = 0;
+	auto checkStateLeak = [&](const char* phase, CEventClient* client) {
+		if (s_leakLogCount >= 20 || globalRendering == nullptr)
+			return;
+		GLint vp[4] = {0, 0, 0, 0};
+		glGetIntegerv(GL_VIEWPORT, vp);
+		GLint fbo = 0;
+		glGetIntegerv(GL_FRAMEBUFFER_BINDING_EXT, &fbo);
+		if (fbo != 0 || vp[2] != globalRendering->viewSizeX || vp[3] != globalRendering->viewSizeY) {
+			s_leakLogCount++;
+			LOG_L(L_DEBUG, "[ScreenDiag::Leak] %s client='%s': FBO=%d, vp=(%d,%d,%d,%d) vs expected viewSize=(%d,%d)",
+				phase, client ? client->GetName().c_str() : "initial",
+				fbo, vp[0], vp[1], vp[2], vp[3], globalRendering->viewSizeX, globalRendering->viewSizeY);
+		}
+	};
+
+	checkStateLeak("Initial", listDrawScreen[0]);
+	listDrawScreen[0]->DrawScreen();
+
+	for (size_t i = 1; i < listDrawScreen.size(); ) {
+		LuaOpenGL::ResetDrawScreen();
+		CEventClient* ec = listDrawScreen[i];
+		checkStateLeak("PreDraw", ec);
+		ec->DrawScreen();
+
+		if (i < listDrawScreen.size() && ec == listDrawScreen[i])
+			++i;
+	}
+
+	LuaOpenGL::DisableDrawScreen();
+}
+
 DRAW_CALLIN(InMiniMap)
 DRAW_CALLIN(InMiniMapBackground)
 
@@ -838,7 +880,19 @@ bool CEventHandler::KeyMapChanged()
 bool CEventHandler::KeyPress(int keyCode, int scanCode, bool isRepeat)
 {
 	ZoneScoped;
-	return ControlReverseIterateDefTrue(listKeyPress, &CEventClient::KeyPress, keyCode, scanCode, isRepeat);
+	const bool isArrowKey = (keyCode == SDLK_UP || keyCode == SDLK_DOWN ||
+	                         keyCode == SDLK_LEFT || keyCode == SDLK_RIGHT);
+	for (size_t i = 0; i < listKeyPress.size(); i++) {
+		CEventClient* ec = listKeyPress[listKeyPress.size() - 1 - i];
+		if (ec->KeyPress(keyCode, scanCode, isRepeat)) {
+			if (isArrowKey) {
+				LOG_L(L_DEBUG, "[ArrowDiag::LuaConsumer] Arrow key 0x%X consumed by CEventClient '%s'",
+					keyCode, ec->GetName().c_str());
+			}
+			return true;
+		}
+	}
+	return false;
 }
 
 bool CEventHandler::KeyRelease(int keyCode, int scanCode)

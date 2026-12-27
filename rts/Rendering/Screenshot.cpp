@@ -30,8 +30,29 @@ struct FunctionArgs
 
 static std::shared_future<void> fut = {};
 
+struct PendingScreenshot {
+	bool pending = false;
+	std::string type;
+	unsigned quality = 80;
+};
+static PendingScreenshot s_pendingScreenshot;
+
 void TakeScreenshot(std::string type, unsigned quality)
 {
+	s_pendingScreenshot.pending = true;
+	s_pendingScreenshot.type = type;
+	s_pendingScreenshot.quality = quality;
+}
+
+void TakeDeferredScreenshot()
+{
+	if (!s_pendingScreenshot.pending)
+		return;
+	s_pendingScreenshot.pending = false;
+
+	std::string type = s_pendingScreenshot.type;
+	unsigned quality = s_pendingScreenshot.quality;
+
 	if (type.empty())
 		type = "png";
 
@@ -44,8 +65,8 @@ void TakeScreenshot(std::string type, unsigned quality)
 	}
 
 	FunctionArgs args;
-	args.x  = globalRendering->winSizeX;
-	args.y  = globalRendering->winSizeY;
+	args.x  = (globalRendering != nullptr && globalRendering->viewSizeX > 0) ? globalRendering->viewSizeX : globalRendering->winSizeX;
+	args.y  = (globalRendering != nullptr && globalRendering->viewSizeY > 0) ? globalRendering->viewSizeY : globalRendering->winSizeY;
 	args.x += ((4 - (args.x % 4)) * int((args.x % 4) != 0));
 
 	// note: we no longer increment the counter until a "file not found" occurs

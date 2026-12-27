@@ -1198,10 +1198,12 @@ bool SpringApp::MainEventHandler(const SDL_Event& event)
 				} break;
 
 				case SDL_WINDOWEVENT_FOCUS_GAINED: {
+					LOG_L(L_DEBUG, "[SpringApp::%s][SDL_WINDOWEVENT_FOCUS_GAINED]", __func__);
 					// update keydown table
 					KeyInput::Update(keyBindings.GetFakeMetaKey());
 				} break;
 				case SDL_WINDOWEVENT_FOCUS_LOST: {
+					LOG_L(L_DEBUG, "[SpringApp::%s][SDL_WINDOWEVENT_FOCUS_LOST]", __func__);
 					Watchdog::ClearTimer(WDT_MAIN, true);
 
 					// SDL has some bug and does not update modstate on alt+tab/minimize etc.
@@ -1274,6 +1276,12 @@ bool SpringApp::MainEventHandler(const SDL_Event& event)
 		} break;
 		case SDL_KEYDOWN: {
 			KeyInput::Update(keyBindings.GetFakeMetaKey());
+
+			if (event.key.keysym.sym == SDLK_UP || event.key.keysym.sym == SDLK_DOWN ||
+			    event.key.keysym.sym == SDLK_LEFT || event.key.keysym.sym == SDLK_RIGHT) {
+				LOG_L(L_DEBUG, "[MacFocusDiag::SDL_KEYDOWN] sym=0x%X scancode=0x%X repeat=%d activeController=%p",
+					event.key.keysym.sym, event.key.keysym.scancode, event.key.repeat, activeController);
+			}
 
 			if (activeController != nullptr) {
 				int keyCode = CKeyCodes::GetNormalizedSymbol(event.key.keysym.sym);

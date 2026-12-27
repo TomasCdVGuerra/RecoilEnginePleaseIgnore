@@ -81,7 +81,16 @@ bool IMouseInput::HandleSDLMouseEvent(const SDL_Event& event)
 			const int2 pixelPos = WindowToPixelCoords(event.button.x, event.button.y);
 			mousepos = pixelPos;
 
-			LOG_L(L_INFO, "[MouseInput] SDL_MOUSEBUTTONDOWN button=%d raw_win=(%d, %d) scaled_phys=(%d, %d) pixelScale=(%.2f, %.2f)",
+#ifdef __APPLE__
+			if (globalRendering != nullptr && globalRendering->GetWindow() != nullptr) {
+				if ((SDL_GetWindowFlags(globalRendering->GetWindow()) & SDL_WINDOW_INPUT_FOCUS) == 0) {
+					LOG_L(L_DEBUG, "[MouseInput] Window lacked keyboard focus on click; raising window to activate");
+					SDL_RaiseWindow(globalRendering->GetWindow());
+				}
+			}
+#endif
+
+			LOG_L(L_DEBUG, "[MouseInput] SDL_MOUSEBUTTONDOWN button=%d raw_win=(%d, %d) scaled_phys=(%d, %d) pixelScale=(%.2f, %.2f)",
 				event.button.button, event.button.x, event.button.y, pixelPos.x, pixelPos.y,
 				(globalRendering != nullptr ? globalRendering->pixelScaleX : 1.0f),
 				(globalRendering != nullptr ? globalRendering->pixelScaleY : 1.0f));

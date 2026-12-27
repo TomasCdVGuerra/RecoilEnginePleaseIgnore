@@ -37,6 +37,11 @@ namespace WindowManagerHelper {
 	 * @brief returns the window-state of the given window in SDL_GetWindowFlags() format
 	 */
 	void SetWindowResizable(SDL_Window* window, bool resizable);
+
+	/**
+	 * @brief activates the process and brings the window to the foreground
+	 */
+	void MakeWindowActive(SDL_Window* window);
 };
 
 #endif // WINDOW_MANAGER_HELPER_H
