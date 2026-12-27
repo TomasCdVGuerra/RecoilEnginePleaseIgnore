@@ -3328,6 +3328,10 @@ bool CLuaHandle::KeyPress(int keyCode, int scanCode, bool isRepeat)
 
 	const bool retval = luaL_optboolean(L, -1, false);
 	lua_pop(L, 1);
+	if (retval && (keyCode == SDLK_UP || keyCode == SDLK_DOWN || keyCode == SDLK_LEFT || keyCode == SDLK_RIGHT)) {
+		LOG_L(L_DEBUG, "[ArrowDiag::LuaHandle] %s consumed arrow key 0x%X (SDL1=%d)",
+			GetName().c_str(), keyCode, SDL21_keysyms(keyCode));
+	}
 	return retval;
 }
 

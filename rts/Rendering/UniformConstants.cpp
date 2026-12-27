@@ -183,6 +183,12 @@ void UniformConstants::UpdateMatricesImpl(UniformMatricesBuffer* updateBuffer)
 	updateBuffer->cameraProjInv = camPlayer->GetProjectionMatrixInverse();
 	updateBuffer->cameraViewProjInv = camPlayer->GetViewProjectionMatrixInverse();
 
+	if (!globalRendering->supportClipSpaceControl) {
+		const CMatrix44f clipCtrlInv = CMatrix44f::ClipControl(1.0f).Invert();
+		updateBuffer->cameraProjInv = updateBuffer->cameraProjInv * clipCtrlInv;
+		updateBuffer->cameraViewProjInv = updateBuffer->cameraViewProjInv * clipCtrlInv;
+	}
+
 	updateBuffer->shadowView = shadowHandler.GetShadowViewMatrix(CShadowHandler::SHADOWMAT_TYPE_DRAWING);
 	updateBuffer->shadowProj = shadowHandler.GetShadowProjMatrix(CShadowHandler::SHADOWMAT_TYPE_DRAWING);
 	updateBuffer->shadowViewProj = updateBuffer->shadowProj * updateBuffer->shadowView;

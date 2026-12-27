@@ -16,6 +16,9 @@
 #include <Rml/Backends/RmlUi_Backend.h>
 
 
+#include "Game/Camera.h"
+#include <SDL_keycode.h>
+
 CGameInputReceiver::CGameInputReceiver()
 : CInputReceiver(MANUAL)
 {
@@ -37,49 +40,103 @@ bool CGameInputReceiver::KeyPressed(int keyCode, int scanCode, bool isRepeat)
 
 	lastActionList = keyBindings.GetActionList(curKeyCodeChain, curScanCodeChain);
 
-	if (RmlGui::ProcessKeyPressed(keyCode, scanCode, isRepeat))
-		return false;
+	const bool isArrowKey = (keyCode == SDLK_UP || keyCode == SDLK_DOWN ||
+	                         keyCode == SDLK_LEFT || keyCode == SDLK_RIGHT);
 
-	if (gameTextInput.ConsumePressedKey(keyCode, scanCode, lastActionList))
-		return false;
+	if (isArrowKey) {
+		LOG_L(L_DEBUG, "[ArrowDiag::KeyPressed] sym=0x%X scan=0x%X isRepeat=%d #actions=%zu",
+			keyCode, scanCode, isRepeat, lastActionList.size());
+		for (const Action& a : lastActionList) {
+			LOG_L(L_DEBUG, "[ArrowDiag::Action] '%s' boundWith='%s'", a.command.c_str(), a.boundWith.c_str());
+		}
+	}
 
-	if (luaInputReceiver->KeyPressed(keyCode, scanCode, isRepeat))
+	if (RmlGui::ProcessKeyPressed(keyCode, scanCode, isRepeat)) {
+		if (isArrowKey) LOG_L(L_DEBUG, "[ArrowDiag::Consumed] Consumed by RmlGui!");
 		return false;
+	}
 
+	if (gameTextInput.ConsumePressedKey(keyCode, scanCode, lastActionList)) {
+		if (isArrowKey) LOG_L(L_DEBUG, "[ArrowDiag::Consumed] Consumed by gameTextInput (userWriting=%d)!", gameTextInput.userWriting);
+		return false;
+	}
+
+	if (luaInputReceiver->KeyPressed(keyCode, scanCode, isRepeat)) {
+		if (isArrowKey) LOG_L(L_DEBUG, "[ArrowDiag::Consumed] Consumed by luaInputReceiver (LuaUI/widgets)!");
+		return false;
+	}
 
 	// try the input receivers
 	for (CInputReceiver* recv: CInputReceiver::GetReceivers()) {
-		if (recv != nullptr && recv->KeyPressed(keyCode, scanCode, isRepeat))
+		if (recv != nullptr && recv->KeyPressed(keyCode, scanCode, isRepeat)) {
+			if (isArrowKey) LOG_L(L_DEBUG, "[ArrowDiag::Consumed] Consumed by CInputReceiver!");
 			return false;
+		}
 	}
 
-	return TryOnPressActions(isRepeat);
+	if (isArrowKey) {
+		LOG_L(L_DEBUG, "[ArrowDiag::TryOnPressActions] Reached TryOnPressActions!");
+	}
+
+	const bool handled = TryOnPressActions(isRepeat);
+	if (isArrowKey) {
+		LOG_L(L_DEBUG, "[ArrowDiag::TryOnPressActions] Handled=%d, camMovState: fwd=%d bck=%d lft=%d rgt=%d",
+			handled,
+			camera->GetMovState()[CCamera::MOVE_STATE_FWD],
+			camera->GetMovState()[CCamera::MOVE_STATE_BCK],
+			camera->GetMovState()[CCamera::MOVE_STATE_LFT],
+			camera->GetMovState()[CCamera::MOVE_STATE_RGT]);
+	}
+
+	return handled;
 }
 
 bool CGameInputReceiver::KeyReleased(int keyCode, int scanCode)
 {
-	if (RmlGui::ProcessKeyReleased(keyCode, scanCode))
-		return false;
+	const bool isArrowKey = (keyCode == SDLK_UP || keyCode == SDLK_DOWN ||
+	                         keyCode == SDLK_LEFT || keyCode == SDLK_RIGHT);
+	if (isArrowKey) {
+		LOG_L(L_DEBUG, "[ArrowDiag::KeyReleased] sym=0x%X scan=0x%X", keyCode, scanCode);
+	}
 
-	if (gameTextInput.ConsumeReleasedKey(keyCode, scanCode))
+	if (RmlGui::ProcessKeyReleased(keyCode, scanCode)) {
+		if (isArrowKey) LOG_L(L_DEBUG, "[ArrowDiag::ReleaseConsumed] by RmlGui!");
 		return false;
+	}
+
+	if (gameTextInput.ConsumeReleasedKey(keyCode, scanCode)) {
+		if (isArrowKey) LOG_L(L_DEBUG, "[ArrowDiag::ReleaseConsumed] by gameTextInput!");
+		return false;
+	}
 
 	// update actionlist for lua consumer
 	lastActionList = keyBindings.GetActionList(keyCode, scanCode);
 
-	if (luaInputReceiver->KeyReleased(keyCode, scanCode))
+	if (luaInputReceiver->KeyReleased(keyCode, scanCode)) {
+		if (isArrowKey) LOG_L(L_DEBUG, "[ArrowDiag::ReleaseConsumed] by luaInputReceiver!");
 		return false;
+	}
 
 	// try the input receivers
 	for (CInputReceiver* recv: CInputReceiver::GetReceivers()) {
 		if (recv != nullptr && recv->KeyReleased(keyCode, scanCode)) {
+			if (isArrowKey) LOG_L(L_DEBUG, "[ArrowDiag::ReleaseConsumed] by CInputReceiver!");
 			return false;
 		}
 	}
 
 	for (const Action& action: lastActionList) {
-		if (game->ActionReleased(action))
+		if (game->ActionReleased(action)) {
+			if (isArrowKey) {
+				LOG_L(L_DEBUG, "[ArrowDiag::ActionReleased] Action '%s' released, camMovState: fwd=%d bck=%d lft=%d rgt=%d",
+					action.command.c_str(),
+					camera->GetMovState()[CCamera::MOVE_STATE_FWD],
+					camera->GetMovState()[CCamera::MOVE_STATE_BCK],
+					camera->GetMovState()[CCamera::MOVE_STATE_LFT],
+					camera->GetMovState()[CCamera::MOVE_STATE_RGT]);
+			}
 			return false;
+		}
 	}
 
 	return false;

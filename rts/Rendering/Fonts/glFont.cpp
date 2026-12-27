@@ -715,12 +715,14 @@ void CglFont::DrawBuffered(bool userDefinedBlending)
 void CglFont::DrawWorldBuffered(bool userDefinedBlending)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+	inWorldPrint = true;
 	glPushMatrix();
 	glMultMatrixf(camera->GetBillBoardMatrix());
 
 	DrawBuffered(userDefinedBlending);
 
 	glPopMatrix();
+	inWorldPrint = false;
 }
 
 template<int shiftXC, int shiftYC, bool outline>
@@ -819,6 +821,7 @@ void CglFont::glWorldPrint(const float3& p, const float size, const std::string&
 	RECOIL_DETAILED_TRACY_ZONE;
 	const bool buffered = (options & FONT_BUFFERED) == FONT_BUFFERED;
 	if (!buffered) {
+		inWorldPrint = true;
 		glPushMatrix();
 
 		CMatrix44f tbM = camera->GetBillBoardMatrix();
@@ -834,6 +837,7 @@ void CglFont::glWorldPrint(const float3& p, const float size, const std::string&
 		End();
 
 		glPopMatrix();
+		inWorldPrint = false;
 	}
 	else {
 		CMatrix44f bm = camera->GetBillBoardMatrix();
@@ -857,8 +861,9 @@ void CglFont::glPrint(float x, float y, float s, const int options, const std::s
 	RECOIL_DETAILED_TRACY_ZONE;
 	// s := scale or absolute size?
 	if (options & FONT_SCALE) {
-		s *= fontSize;
-	} else {
+		const float scale = (globalRendering != nullptr && globalRendering->pixelScaleY > 0.0f) ? globalRendering->pixelScaleY : 1.0f;
+		s *= (scale > 0.0f ? (fontSize / scale) : fontSize);
+	} else if (options & FONT_NORM) {
 		s *= (globalRendering != nullptr && globalRendering->pixelScaleY > 0.0f) ? globalRendering->pixelScaleY : 1.0f;
 	}
 
@@ -1055,8 +1060,9 @@ void CglFont::glPrintTable(float x, float y, float s, const int options, const s
 	// s := scale or absolute size?
 	float ss = s;
 	if (options & FONT_SCALE) {
-		ss *= fontSize;
-	} else {
+		const float scale = (globalRendering != nullptr && globalRendering->pixelScaleY > 0.0f) ? globalRendering->pixelScaleY : 1.0f;
+		ss *= (scale > 0.0f ? (fontSize / scale) : fontSize);
+	} else if (options & FONT_NORM) {
 		ss *= (globalRendering != nullptr && globalRendering->pixelScaleY > 0.0f) ? globalRendering->pixelScaleY : 1.0f;
 	}
 

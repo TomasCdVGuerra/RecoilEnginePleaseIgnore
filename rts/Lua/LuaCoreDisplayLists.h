@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <cstdint>
 #include <atomic>
+#include <mutex>
 #include <utility>
 
 #include "Rendering/GL/myGL.h"
@@ -14,9 +15,18 @@
 
 struct CoreDrawBatch {
 	bool hasTexture = false;
+	bool hasExplicitColor = false;
 	GLuint textureId = 0;
 	std::vector<VA_TYPE_2DTC> texturedVerts;
 	std::vector<VA_TYPE_2DC> untexturedVerts;
+};
+
+struct CoreFontBatch {
+	GLuint textureId = 0;
+	bool hasColor = false;
+	CMatrix44f matrix = CMatrix44f::Identity();
+	std::vector<VA_TYPE_TC> outlineVerts;
+	std::vector<VA_TYPE_TC> primaryVerts;
 };
 
 struct CoreDListCmd {
@@ -30,9 +40,11 @@ struct CoreDListCmd {
 		CMD_SCALE,
 		CMD_ROTATE,
 		CMD_LOAD_IDENTITY,
+		CMD_DRAW_FONT,
 	} type = CMD_DRAW_BATCH;
 
 	CoreDrawBatch batch;
+	CoreFontBatch fontBatch;
 	struct {
 		GLuint target = GL_TEXTURE_2D;
 		GLuint id = 0;
@@ -59,17 +71,35 @@ public:
 
 	static GLuint AllocListId()
 	{
-		static std::atomic<GLuint> counter{CORE_LIST_BASE_ID};
-		return ++counter;
+		std::lock_guard<std::mutex> lock(GetMutex());
+		GLuint& counter = GetCounterInternal();
+		for (size_t attempts = 0; attempts < 0x7FFFFFFF; ++attempts) {
+			if (counter == 0xFFFFFFFF)
+				counter = CORE_LIST_BASE_ID;
+			++counter;
+			if (GetStorage().find(counter) == GetStorage().end()) {
+				GetStorage().emplace(counter, CoreDisplayList{});
+				return counter;
+			}
+		}
+		return 0;
+	}
+
+	static void SetCounterForTest(GLuint val)
+	{
+		std::lock_guard<std::mutex> lock(GetMutex());
+		GetCounterInternal() = val;
 	}
 
 	static void StoreList(GLuint id, CoreDisplayList&& list)
 	{
+		std::lock_guard<std::mutex> lock(GetMutex());
 		GetStorage()[id] = std::move(list);
 	}
 
 	static const CoreDisplayList* FindList(GLuint id)
 	{
+		std::lock_guard<std::mutex> lock(GetMutex());
 		const auto& map = GetStorage();
 		auto it = map.find(id);
 		if (it != map.end())
@@ -79,6 +109,7 @@ public:
 
 	static CoreDisplayList* FindListMutable(GLuint id)
 	{
+		std::lock_guard<std::mutex> lock(GetMutex());
 		auto& map = GetStorage();
 		auto it = map.find(id);
 		if (it != map.end())
@@ -88,24 +119,29 @@ public:
 
 	static bool DeleteList(GLuint id)
 	{
+		std::lock_guard<std::mutex> lock(GetMutex());
 		return GetStorage().erase(id) > 0;
 	}
 
 	static void AddCommand(GLuint id, CoreDListCmd&& cmd)
 	{
-		auto* list = FindListMutable(id);
-		if (list != nullptr) {
-			list->commands.push_back(std::move(cmd));
+		std::lock_guard<std::mutex> lock(GetMutex());
+		auto& map = GetStorage();
+		auto it = map.find(id);
+		if (it != map.end()) {
+			it->second.commands.push_back(std::move(cmd));
 		}
 	}
 
 	static void Clear()
 	{
+		std::lock_guard<std::mutex> lock(GetMutex());
 		GetStorage().clear();
 	}
 
 	static size_t GetCount()
 	{
+		std::lock_guard<std::mutex> lock(GetMutex());
 		return GetStorage().size();
 	}
 
@@ -114,16 +150,31 @@ public:
 		const unsigned int globalId = ctxLists.GetDList(localIndex);
 		if (globalId <= CORE_LIST_BASE_ID)
 			return nullptr;
-		return FindList(globalId);
+		std::lock_guard<std::mutex> lock(GetMutex());
+		const auto& map = GetStorage();
+		auto it = map.find(globalId);
+		if (it != map.end())
+			return &it->second;
+		return nullptr;
 	}
 
 	template <typename CmdHandler>
 	static bool ExecuteCommands(const CLuaDisplayLists& ctxLists, unsigned int localIndex, CmdHandler&& handler)
 	{
-		const CoreDisplayList* list = ResolveList(ctxLists, localIndex);
-		if (list == nullptr)
+		const unsigned int globalId = ctxLists.GetDList(localIndex);
+		if (globalId <= CORE_LIST_BASE_ID)
 			return false;
-		for (const auto& cmd : list->commands) {
+
+		std::vector<CoreDListCmd> cmds;
+		{
+			std::lock_guard<std::mutex> lock(GetMutex());
+			const auto& map = GetStorage();
+			auto it = map.find(globalId);
+			if (it == map.end())
+				return false;
+			cmds = it->second.commands;
+		}
+		for (const auto& cmd : cmds) {
 			handler(cmd);
 		}
 		return true;
@@ -141,7 +192,53 @@ public:
 		CLuaDisplayLists::SetDeleteListCallback(OnListFreed);
 	}
 
+	static void SetActiveRecordingId(GLuint id)
+	{
+		std::lock_guard<std::mutex> lock(GetMutex());
+		GetActiveRecordingIdInternal() = id;
+	}
+
+	static bool IsRecording()
+	{
+		std::lock_guard<std::mutex> lock(GetMutex());
+		return GetActiveRecordingIdInternal() != 0;
+	}
+
+	static void RecordFontBatch(CoreFontBatch&& batch)
+	{
+		std::lock_guard<std::mutex> lock(GetMutex());
+		const GLuint activeId = GetActiveRecordingIdInternal();
+		if (activeId != 0) {
+			auto& map = GetStorage();
+			auto it = map.find(activeId);
+			if (it != map.end()) {
+				CoreDListCmd cmd;
+				cmd.type = CoreDListCmd::CMD_DRAW_FONT;
+				cmd.fontBatch = std::move(batch);
+				it->second.commands.push_back(std::move(cmd));
+			}
+		}
+	}
+
 private:
+	static std::mutex& GetMutex()
+	{
+		static std::mutex s_mutex;
+		return s_mutex;
+	}
+
+	static GLuint& GetCounterInternal()
+	{
+		static GLuint counter = CORE_LIST_BASE_ID;
+		return counter;
+	}
+
+	static GLuint& GetActiveRecordingIdInternal()
+	{
+		static GLuint activeId = 0;
+		return activeId;
+	}
+
 	static std::unordered_map<GLuint, CoreDisplayList>& GetStorage()
 	{
 		static std::unordered_map<GLuint, CoreDisplayList> storage;

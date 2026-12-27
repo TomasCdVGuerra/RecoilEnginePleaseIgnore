@@ -145,7 +145,11 @@ inline std::string UniformConstants::SetGLSLDefinition(int binding)
 
 	std::ostringstream output;
 
+#if defined(__APPLE__)
+	output << fmt::format("layout(std140) uniform {} {{\n", dummy.GetClass()->name);
+#else
 	output << fmt::format("layout(std140, binding = {}) uniform {} {{\n", binding, dummy.GetClass()->name); // {{ - escaped {
+#endif
 
 	for (const auto& [offset, info] : membersMap) {
 		const auto& [name, tname] = info;

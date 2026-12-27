@@ -652,40 +652,21 @@ void CommandDrawer::DrawDefaultCommand(const Command& c, const CUnit* owner) con
 	lineDrawer.DrawLineAndIcon(dd->cmdIconID, unit->GetObjDrawErrorPos(owner->allyteam), dd->color);
 }
 
-void CommandDrawer::DrawQuedBuildingSquares(const CBuilderCAI* cai) const
+void CommandDrawer::DrawQuedBuildingSquares(const CBuilderCAI* cai, const float* boxColorFloats) const
 {
 	const CCommandQueue& commandQue = cai->commandQue;
 	const auto& buildOptions = cai->buildOptions;
 
-	unsigned int  buildCommands = 0;
-	unsigned int uwaterCommands = 0;
+	const float* colFloats = (boxColorFloats != nullptr) ? boxColorFloats : cmdColors.buildBox;
+	const SColor boxColor(
+		static_cast<uint8_t>(std::clamp(colFloats[0], 0.0f, 1.0f) * 255.0f),
+		static_cast<uint8_t>(std::clamp(colFloats[1], 0.0f, 1.0f) * 255.0f),
+		static_cast<uint8_t>(std::clamp(colFloats[2], 0.0f, 1.0f) * 255.0f),
+		static_cast<uint8_t>(std::clamp(colFloats[3], 0.0f, 1.0f) * 255.0f)
+	);
 
-	for (const Command& c: commandQue) {
-		if (buildOptions.find(c.GetID()) == buildOptions.end())
-			continue;
-
-		BuildInfo bi;
-
-		if (!bi.Parse(c))
-			continue;
-
-		bi.pos = CGameHelper::Pos2BuildPos(bi, false);
-
-		buildCommands += 1;
-		uwaterCommands += (bi.pos.y < CGround::GetWaterLevel(bi.pos.x, bi.pos.z));
-	}
-
-	// worst case - 2 squares per building (when underwater) - 8 vertices * 3 floats
-	std::vector<GLfloat>   quadVerts(buildCommands * 12);
-	std::vector<GLfloat> uwquadVerts(buildCommands * 12); // underwater
-	// 4 vertical lines
-	std::vector<GLfloat> lineVerts(uwaterCommands * 24);
-	// colors for lines
-	std::vector<GLfloat> lineColors(uwaterCommands * 48);
-
-	unsigned int   quadcounter = 0;
-	unsigned int uwquadcounter = 0;
-	unsigned int   linecounter = 0;
+	auto& rb = RenderBuffer::GetTypedRenderBuffer<VA_TYPE_C>();
+	bool hasAny = false;
 
 	for (const Command& c: commandQue) {
 		if (buildOptions.find(c.GetID()) == buildOptions.end())
@@ -707,94 +688,39 @@ void CommandDrawer::DrawQuedBuildingSquares(const CBuilderCAI* cai) const
 		const float x2 = bi.pos.x + xsize;
 		const float z2 = bi.pos.z + zsize;
 
-		quadVerts[quadcounter++] = x1;
-		quadVerts[quadcounter++] = h + 1;
-		quadVerts[quadcounter++] = z1;
-		quadVerts[quadcounter++] = x1;
-		quadVerts[quadcounter++] = h + 1;
-		quadVerts[quadcounter++] = z2;
-		quadVerts[quadcounter++] = x2;
-		quadVerts[quadcounter++] = h + 1;
-		quadVerts[quadcounter++] = z2;
-		quadVerts[quadcounter++] = x2;
-		quadVerts[quadcounter++] = h + 1;
-		quadVerts[quadcounter++] = z1;
+		rb.AddQuadLines(
+			{ float3(x1, h + 1.0f, z1), boxColor },
+			{ float3(x1, h + 1.0f, z2), boxColor },
+			{ float3(x2, h + 1.0f, z2), boxColor },
+			{ float3(x2, h + 1.0f, z1), boxColor }
+		);
+		hasAny = true;
 
 		if (bi.pos.y >= 0.0f)
 			continue;
 
-		const float col[8] = {
-			0.0f, 0.0f, 1.0f, 0.5f, // start color
-			0.0f, 0.5f, 1.0f, 1.0f, // end color
-		};
+		const SColor uwColor(0, 128, 255, 255);
+		rb.AddQuadLines(
+			{ float3(x1, 0.0f, z1), uwColor },
+			{ float3(x1, 0.0f, z2), uwColor },
+			{ float3(x2, 0.0f, z2), uwColor },
+			{ float3(x2, 0.0f, z1), uwColor }
+		);
 
-		uwquadVerts[uwquadcounter++] = x1;
-		uwquadVerts[uwquadcounter++] = 0.0f;
-		uwquadVerts[uwquadcounter++] = z1;
-		uwquadVerts[uwquadcounter++] = x1;
-		uwquadVerts[uwquadcounter++] = 0.0f;
-		uwquadVerts[uwquadcounter++] = z2;
-		uwquadVerts[uwquadcounter++] = x2;
-		uwquadVerts[uwquadcounter++] = 0.0f;
-		uwquadVerts[uwquadcounter++] = z2;
-		uwquadVerts[uwquadcounter++] = x2;
-		uwquadVerts[uwquadcounter++] = 0.0f;
-		uwquadVerts[uwquadcounter++] = z1;
-
-		for (int i = 0; i < 4; ++i) {
-			std::copy(col, col + 8, lineColors.begin() + linecounter * 2 + i * 8);
-		}
-
-		lineVerts[linecounter++] = x1;
-		lineVerts[linecounter++] = h;
-		lineVerts[linecounter++] = z1;
-		lineVerts[linecounter++] = x1;
-		lineVerts[linecounter++] = 0.0f;
-		lineVerts[linecounter++] = z1;
-
-		lineVerts[linecounter++] = x2;
-		lineVerts[linecounter++] = h;
-		lineVerts[linecounter++] = z1;
-		lineVerts[linecounter++] = x2;
-		lineVerts[linecounter++] = 0.0f;
-		lineVerts[linecounter++] = z1;
-
-		lineVerts[linecounter++] = x2;
-		lineVerts[linecounter++] = h;
-		lineVerts[linecounter++] = z2;
-		lineVerts[linecounter++] = x2;
-		lineVerts[linecounter++] = 0.0f;
-		lineVerts[linecounter++] = z2;
-
-		lineVerts[linecounter++] = x1;
-		lineVerts[linecounter++] = h;
-		lineVerts[linecounter++] = z2;
-		lineVerts[linecounter++] = x1;
-		lineVerts[linecounter++] = 0.0f;
-		lineVerts[linecounter++] = z2;
+		const SColor startCol(0, 0, 255, 128);
+		const SColor endCol(0, 128, 255, 255);
+		rb.AddLine({ float3(x1, h, z1), startCol }, { float3(x1, 0.0f, z1), endCol });
+		rb.AddLine({ float3(x2, h, z1), startCol }, { float3(x2, 0.0f, z1), endCol });
+		rb.AddLine({ float3(x2, h, z2), startCol }, { float3(x2, 0.0f, z2), endCol });
+		rb.AddLine({ float3(x1, h, z2), startCol }, { float3(x1, 0.0f, z2), endCol });
 	}
 
-	if (quadcounter > 0) {
-		glEnableClientState(GL_VERTEX_ARRAY);
-		glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
-		glVertexPointer(3, GL_FLOAT, 0, &quadVerts[0]);
-		glDrawArrays(GL_QUADS, 0, quadcounter / 3);
-
-		if (linecounter > 0) {
-			glPushAttrib(GL_CURRENT_BIT);
-			glColor4f(0.0f, 0.5f, 1.0f, 1.0f); // same as end color of lines
-			glVertexPointer(3, GL_FLOAT, 0, &uwquadVerts[0]);
-			glDrawArrays(GL_QUADS, 0, uwquadcounter / 3);
-			glPopAttrib();
-
-			glEnableClientState(GL_COLOR_ARRAY);
-			glColorPointer(4, GL_FLOAT, 0, &lineColors[0]);
-			glVertexPointer(3, GL_FLOAT, 0, &lineVerts[0]);
-			glDrawArrays(GL_LINES, 0, linecounter / 3);
-			glDisableClientState(GL_COLOR_ARRAY);
-		}
-
-		glDisableClientState(GL_VERTEX_ARRAY);
+	if (hasAny) {
+		auto& shader = rb.GetShader();
+		shader.Enable();
+		PlatformShaderProfile::UploadCoreMvpMatrix(&shader, false);
+		rb.DrawElements(GL_LINES);
+		shader.Disable();
 	}
 }
 

@@ -463,11 +463,13 @@ namespace {
 			StripExtension(s, "GL_ARB_uniform_buffer_object");
 			StripExtension(s, "GL_ARB_shader_storage_buffer_object");
 			StripExtension(s, "GL_ARB_shading_language_420pack");
+			Shader::StripLayoutBinding(s);
 		}
 		for (auto& d : cleanDefs) {
 			StripExtension(d, "GL_ARB_uniform_buffer_object");
 			StripExtension(d, "GL_ARB_shader_storage_buffer_object");
 			StripExtension(d, "GL_ARB_shading_language_420pack");
+			Shader::StripLayoutBinding(d);
 		}
 
 		std::string combinedSrc;
@@ -865,7 +867,15 @@ int LuaShaders::CreateShader(lua_State* L)
 	if (glGetUniformBlockIndex != nullptr && glUniformBlockBinding != nullptr) {
 		GLuint blockIdx = glGetUniformBlockIndex(prog, "UniformMatricesBuffer");
 		if (blockIdx != GL_INVALID_INDEX) {
-			glUniformBlockBinding(prog, blockIdx, 0);
+			glUniformBlockBinding(prog, blockIdx, UniformConstants::UBO_MATRIX_IDX);
+		}
+		blockIdx = glGetUniformBlockIndex(prog, "UniformMatrixBuffer");
+		if (blockIdx != GL_INVALID_INDEX) {
+			glUniformBlockBinding(prog, blockIdx, UniformConstants::UBO_MATRIX_IDX);
+		}
+		blockIdx = glGetUniformBlockIndex(prog, "UniformParamsBuffer");
+		if (blockIdx != GL_INVALID_INDEX) {
+			glUniformBlockBinding(prog, blockIdx, UniformConstants::UBO_PARAMS_IDX);
 		}
 	}
 #endif

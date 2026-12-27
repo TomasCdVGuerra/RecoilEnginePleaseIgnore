@@ -14,6 +14,8 @@
 #include "Rendering/Env/WaterRendering.h"
 #include "Rendering/Env/MapRendering.h"
 #include "Rendering/GL/myGL.h"
+#include "Rendering/GL/CoreMatrixTracker.h"
+#include "Rendering/GlobalRenderingInfo.h"
 #include "Rendering/Map/InfoTexture/IInfoTextureHandler.h"
 #include "Rendering/Shaders/ShaderHandler.h"
 #include "Rendering/Shaders/Shader.h"
@@ -287,6 +289,33 @@ void SMFRenderStateGLSL::Enable(const CSMFGroundDrawer* smfGroundDrawer, const D
 	currShader->SetFlag("HAVE_INFOTEX", infoTextureHandler->IsEnabled());
 
 	currShader->Enable();
+#if defined(__APPLE__)
+	if (globalRenderingInfo.glContextIsCore) {
+		CoreMatrixTracker::UploadActiveMatrices(currShader->GetObjID());
+		static bool loggedOnce = false;
+		if (!loggedOnce) {
+			loggedOnce = true;
+			const unsigned int prog = currShader->GetObjID();
+			GLint locMV = glGetUniformLocation(prog, "recoil_ModelViewMatrix");
+			GLint locMVInv = glGetUniformLocation(prog, "recoil_ModelViewMatrixInverse");
+			GLint locProj = glGetUniformLocation(prog, "recoil_ProjectionMatrix");
+			GLint locMVP = glGetUniformLocation(prog, "recoil_ModelViewProjectionMatrix");
+			const CMatrix44f& mv = CoreMatrixTracker::GetModelViewMatrix();
+			const CMatrix44f& proj = CoreMatrixTracker::GetProjectionMatrix();
+			CMatrix44f mvp = proj * mv;
+			float4 sampleWorldPos(float(mapDims.mapx * 4), 100.0f, float(mapDims.mapy * 4), 1.0f);
+			float4 clipPos = mvp * sampleWorldPos;
+			LOG_L(L_DEBUG, "[SMFTerrainDiag] Shader objID=%u locMV=%d locMVInv=%d locProj=%d locMVP=%d",
+				prog, locMV, locMVInv, locProj, locMVP);
+			LOG_L(L_DEBUG, "[SMFTerrainDiag] Sample worldPos=(%.1f, %.1f, %.1f) -> clipPos=(%.2f, %.2f, %.2f, %.2f) ndc=(%.3f, %.3f, %.3f)",
+				sampleWorldPos.x, sampleWorldPos.y, sampleWorldPos.z,
+				clipPos.x, clipPos.y, clipPos.z, clipPos.w,
+				clipPos.w != 0.0f ? clipPos.x / clipPos.w : 0.0f,
+				clipPos.w != 0.0f ? clipPos.y / clipPos.w : 0.0f,
+				clipPos.w != 0.0f ? clipPos.z / clipPos.w : 0.0f);
+		}
+	}
+#endif
 	currShader->SetUniform("mapHeights", readMap->GetCurrMinHeight(), readMap->GetCurrMaxHeight());
 	currShader->SetUniform("infoTexIntensityMul", float(infoTextureHandler->InMetalMode()) + 1.0f);
 

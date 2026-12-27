@@ -68,4 +68,10 @@ void SetWindowResizable(SDL_Window* window, bool resizable)
 #endif
 }
 
+void MakeWindowActive(SDL_Window* window)
+{
+	if (window != nullptr)
+		SDL_RaiseWindow(window);
+}
+
 }; // namespace WindowManagerHelper

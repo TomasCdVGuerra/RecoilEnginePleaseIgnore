@@ -1,0 +1,3964 @@
+--------------------------------------------------------------------------------
+--
+--  file:    widgets.lua
+--  brief:   the widget manager, a call-in router
+--  author:  Dave Rodgers
+--
+--  Copyright (C) 2007.
+--  Licensed under the terms of the GNU GPL, v2 or later.
+--
+--------------------------------------------------------------------------------
+--------------------------------------------------------------------------------
+
+VFS.Include(LUAUI_DIRNAME .. "Headers/keysym.h.lua", nil, VFS.ZIP)
+VFS.Include(LUAUI_DIRNAME .. "system.lua", nil, VFS.ZIP)
+VFS.Include(LUAUI_DIRNAME .. "callins.lua", nil, VFS.ZIP)
+VFS.Include(LUAUI_DIRNAME .. "savetable.lua", nil, VFS.ZIP)
+
+-- What each widget shares with others through WG, read out of its source as it loads, so the widget
+-- selector can say what depends on what. Optional: a file added to the game since it started is
+-- invisible to VFS until the next start, and that is no reason for LuaUI not to load.
+local widgetDependencies
+do
+	local ok, module = pcall(VFS.Include, LUAUI_DIRNAME .. "Include/widget_dependencies.lua", nil, VFS.ZIP)
+	widgetDependencies = ok and module or nil
+end
+
+local gl = gl
+
+-- Widgets share these tables and can replace their functions for everyone.
+local vfsLoadFile = VFS.LoadFile
+local vfsFileExists = VFS.FileExists
+local vfsDirList = VFS.DirList
+local vfsSubDirs = VFS.SubDirs
+local loadstring = loadstring
+local setfenv = setfenv
+local pcall = pcall
+
+local CONFIG_FILENAME = LUAUI_DIRNAME .. "Config/" .. Game.gameShortName .. ".lua"
+local WIDGET_DIRNAME = LUAUI_DIRNAME .. "Widgets/"
+local RML_WIDGET_DIRNAME = LUAUI_DIRNAME .. "RmlWidgets/"
+
+local SELECTOR_BASENAME = "widget_selector.lua"
+
+local SAFEWRAP = 1
+-- 0: disabled
+-- 1: enabled, but can be overridden by widget.GetInfo().unsafe
+-- 2: always enabled
+
+local SAFEDRAW = false -- requires SAFEWRAP to work
+local glPopAttrib = gl.PopAttrib
+local glPushAttrib = gl.PushAttrib
+
+Spring.SendCommands({
+	"unbindkeyset  Any+f11",
+	"unbindkeyset Ctrl+f11",
+	"bind    f11  luaui selector",
+	"echo LuaUI: bound F11 to the widget selector",
+})
+
+local allowuserwidgets = Spring.GetModOptions().allowuserwidgets
+local allowunitcontrolwidgets = Spring.GetModOptions().allowunitcontrolwidgets
+local isHeadless = (Platform and Platform.isHeadless) or false
+
+local SandboxedSystem = {}
+local SANDBOXED_ERROR_MSG = "User 'unit control' widgets disallowed on this game"
+
+local anonymousMode = Spring.GetModOptions().teamcolors_anonymous_mode
+if anonymousMode ~= "disabled" then
+	allowuserwidgets = false
+
+	-- disabling individual Spring functions isn't really good enough
+	-- disabling user widget draw access would probably do the job but that wouldn't be easy to do
+	Spring.SetTeamColor = function()
+		return true
+	end
+
+	if not Spring.GetSpectatingState() then
+		Spring.SendCommands("info 0")
+	end
+end
+
+if Spring.IsReplay() or Spring.GetSpectatingState() then
+	allowuserwidgets = true
+	allowunitcontrolwidgets = true
+end
+
+widgetHandler = {
+	widgets = {},
+
+	configData = {},
+	-- Every error each widget has raised this session, kept against its file. See RecordError.
+	errorLog = {},
+	-- And how many in all, so a panel can notice a new one with a single comparison.
+	errorCount = 0,
+	orderList = {},
+
+	knownWidgets = {},
+	knownCount = 0,
+	knownChanged = true,
+
+	commands = {},
+	customCommands = {},
+	inCommandsChanged = false,
+
+	allowUserWidgets = true,
+
+	actionHandler = VFS.Include(LUAUI_DIRNAME .. "actions.lua", nil, VFS.ZIP),
+	widgetHashes = {}, -- this is a table of widget md5 values to file names, used for user widget hashing
+
+	WG = {}, -- shared table for widgets
+
+	globals = {}, -- global vars/funcs
+
+	textOwner = nil,
+	mouseOwner = nil,
+	ownedButton = 0,
+
+	chobbyInterface = false, -- will be true when chobby interface is on top
+
+	xViewSize = 1,
+	yViewSize = 1,
+	xViewSizeOld = 1,
+	yViewSizeOld = 1,
+}
+
+-- these call-ins are set to 'nil' if not used
+-- they are setup in UpdateCallIns()
+local flexCallIns = {
+	"GameOver",
+	"GameFrame",
+	"GameFramePost",
+	"GameSetup",
+	"GamePaused",
+	"TeamDied",
+	"TeamChanged",
+	"PlayerAdded",
+	"PlayerRemoved",
+	"PlayerChanged",
+	"ShockFront",
+	"WorldTooltip",
+	"MapDrawCmd",
+	"ActiveCommandChanged",
+	"CameraRotationChanged",
+	"CameraPositionChanged",
+	"DefaultCommand",
+	"UnitCreated",
+	"UnitFinished",
+	"UnitFromFactory",
+	"UnitDestroyed",
+	"UnitDestroyedByTeam", -- NB: called via gadget, not engine
+	"RenderUnitDestroyed",
+	"UnitExperience",
+	"UnitTaken",
+	"UnitGiven",
+	"UnitIdle",
+	"UnitCommand",
+	"UnitCmdDone",
+	"UnitDamaged",
+	"UnitStunned",
+	"UnitEnteredRadar",
+	"UnitEnteredLos",
+	"UnitLeftRadar",
+	"UnitLeftLos",
+	"UnitEnteredWater",
+	"UnitEnteredAir",
+	"UnitLeftWater",
+	"UnitLeftAir",
+	"UnitSeismicPing",
+	"UnitLoaded",
+	"UnitUnloaded",
+	"UnitCloaked",
+	"UnitDecloaked",
+	"UnitMoveFailed",
+	"MetaUnitAdded",
+	"MetaUnitRemoved",
+	"RecvLuaMsg",
+	"StockpileChanged",
+	"SelectionChanged",
+	"DrawGenesis",
+	"DrawGroundPreForward",
+	"DrawGroundPostForward",
+	"DrawGroundPreDeferred",
+	"DrawGroundPostDeferred",
+	"DrawGroundDeferred",
+	"DrawWorld",
+	"DrawWorldPreUnit",
+	"DrawPreDecals",
+	"DrawWorldPreParticles",
+	"DrawWorldShadow",
+	"DrawWorldReflection",
+	"DrawWorldRefraction",
+	"DrawUnitsPostDeferred",
+	"DrawFeaturesPostDeferred",
+	"DrawScreenEffects",
+	"DrawScreenPost",
+	"DrawInMiniMap",
+	"DrawBuildSquare",
+	"DrawOpaqueUnitsLua",
+	"DrawOpaqueFeaturesLua",
+	"DrawAlphaUnitsLua",
+	"DrawAlphaFeaturesLua",
+	"DrawShadowUnitsLua",
+	"DrawShadowFeaturesLua",
+	"SunChanged",
+	"FeatureCreated",
+	"FeatureDestroyed",
+	"UnsyncedHeightMapUpdate",
+}
+if Engine.FeatureSupport.nanoParticleUpdateCallin then
+	flexCallIns[#flexCallIns + 1] = "NanoParticleUpdate"
+end
+local flexCallInMap = {}
+for _, ci in ipairs(flexCallIns) do
+	flexCallInMap[ci] = true
+end
+
+local callInLists = {
+	"FontsChanged",
+	"GamePreload",
+	"GameStart",
+	"Shutdown",
+	"Update",
+	"TextCommand",
+	"CommandNotify",
+	"AllowQuit",
+	"AddConsoleLine",
+	"ViewResize",
+	"DrawScreen",
+	"KeyPress",
+	"KeyRelease",
+	"TextInput",
+	"MousePress",
+	"MouseWheel",
+	"ControllerAdded",
+	"ControllerRemoved",
+	"ControllerConnected",
+	"ControllerDisconnected",
+	"ControllerRemapped",
+	"ControllerButtonUp",
+	"ControllerButtonDown",
+	"ControllerAxisMotion",
+	"IsAbove",
+	"GetTooltip",
+	"GroupChanged",
+	"GameProgress",
+	"CommandsChanged",
+	"LanguageChanged",
+	"UnitBlocked",
+	"BuildOptionsChanged",
+	"VisibleUnitAdded",
+	"VisibleUnitRemoved",
+	"VisibleUnitsChanged",
+	"AlliedUnitAdded",
+	"AlliedUnitRemoved",
+	"AlliedUnitsChanged",
+	"UnitSale",
+	"UnitSold",
+	"VisibleExplosion",
+	"VisibleExplosionBatch",
+	"Barrelfire",
+	"BarrelfireBatch",
+	"CrashingAircraft",
+	"SendStats",
+	"SendStats_GameMode",
+	"ActivityEvent",
+	"FpsEvent",
+	"ApmEvent",
+	"GpuMemEvent",
+	"LuaMemEvent",
+	"SystemEvent",
+	"RankingEvent",
+	"MouseCursorEvent",
+	"CameraBroadcastEvent",
+	"FeatureReclaimStartedETA",
+	"UnitBuildspeedDebuffHealthbars",
+	"UnitBuildspeedDebuffEndHealthbars",
+	"GadgetAddMessage",
+	"GadgetReceiveAwards",
+	"UnitScriptLight",
+	"UnitScriptDistortion",
+	"UnitScriptDecal",
+	"GadgetRemoveGrass",
+	"GadgetCoopStartPoint",
+	"NotificationEvent",
+	"NightFactorChanged",
+	"ScavEvent",
+	"RaptorEvent",
+	"FeatureReclaimStartedHealthbars",
+	"UnitCaptureStartedHealthbars",
+	"ProjectileCreatedReloadHB",
+	"UnitParalyzeDamageHealthbars",
+	"UnitParalyzeDamageEffect",
+	"SelectedUnitsClear",
+	"SelectedUnitsSet",
+	"SelectedUnitsBatchUpdate",
+	"SelectedUnitsRemove",
+	"SelectedUnitsAdd",
+	"LavaRenderState",
+	"ClearMapMarks",
+
+	-- these use mouseOwner instead of lists
+	--  'MouseMove',
+	--  'MouseRelease',
+}
+
+local headlessDisabledCallIns = {
+	FontsChanged = true,
+	ViewResize = true,
+	DrawScreen = true,
+	DrawGenesis = true,
+	DrawGroundDeferred = true,
+	DrawWorld = true,
+	DrawWorldPreUnit = true,
+	DrawPreDecals = true,
+	DrawWorldPreParticles = true,
+	DrawWorldShadow = true,
+	DrawWorldReflection = true,
+	DrawWorldRefraction = true,
+	DrawUnitsPostDeferred = true,
+	DrawFeaturesPostDeferred = true,
+	DrawScreenEffects = true,
+	DrawScreenPost = true,
+	DrawInMiniMap = true,
+	DrawBuildSquare = true,
+	DrawOpaqueUnitsLua = true,
+	DrawOpaqueFeaturesLua = true,
+	DrawAlphaUnitsLua = true,
+	DrawAlphaFeaturesLua = true,
+	DrawShadowUnitsLua = true,
+	DrawShadowFeaturesLua = true,
+	SunChanged = true,
+}
+
+-- append the flex call-ins
+for _, uci in ipairs(flexCallIns) do
+	table.insert(callInLists, uci)
+end
+
+-- initialize the call-in lists
+do
+	for _, listname in ipairs(callInLists) do
+		widgetHandler[listname .. "List"] = {}
+	end
+end
+
+--------------------------------------------------------------------------------
+--------------------------------------------------------------------------------
+--------------------------------------------------------------------------------
+--------------------------------------------------------------------------------
+
+function widgetHandler:LoadConfigData()
+	local chunk, err = loadfile(CONFIG_FILENAME)
+	if chunk == nil or err then
+		if err then
+			Spring.Log("barwidgets.lua", LOG.INFO, err)
+		end
+		return {}
+	elseif chunk() == nil then
+		Spring.Log("barwidgets.lua", LOG.ERROR, "Luaui config file was blank")
+		return {}
+	end
+	local tmp = {}
+	setfenv(chunk, tmp)
+	self.orderList = chunk().order
+	self.configData = chunk().data
+	self.allowUserWidgets = chunk().allowUserWidgets
+	if not self.orderList then
+		self.orderList = {} -- safety
+	end
+	if not self.configData then
+		self.configData = {} -- safety
+	end
+end
+
+-- Writes the widget config out.
+--
+-- A reset asked for on the way out is honoured here rather than at the call site,
+-- because this is called from more places than the shutdown: a widget's own Shutdown can
+-- call it (cmd_terraform_suite does, to leave its suite switched off), and those run
+-- after Shutdown has written - which put the whole config back and left a factory reset
+-- looking like it had done nothing at all.
+function widgetHandler:SaveConfigData()
+	if self.__blankOutConfig then
+		-- Everything goes: which widgets are on, and whatever each of them had saved.
+		table.save({ allowUserWidgets = self.allowUserWidgets }, CONFIG_FILENAME, "-- Widget Custom data and order")
+
+		return
+	end
+
+	local filetable = {}
+	for i, w in ipairs(self.widgets) do
+		if w.GetConfigData then
+			self.configData[w.whInfo.name] = w:GetConfigData()
+		end
+		self.orderList[w.whInfo.name] = i
+	end
+	-- Which widgets are on goes back to what the game enables by default; what each of
+	-- them has saved is kept.
+	if not self.__blankOutOrder then
+		filetable.order = self.orderList
+	end
+	filetable.data = self.configData
+	filetable.allowUserWidgets = self.allowUserWidgets
+	table.save(filetable, CONFIG_FILENAME, "-- Widget Custom data and order, order = 0 disabled widget")
+end
+
+function widgetHandler:SendConfigData()
+	self:LoadConfigData()
+	for i, w in ipairs(self.widgets) do
+		local data = self.configData[w.whInfo.name]
+		if w.SetConfigData and data then
+			w:SetConfigData(data)
+		end
+	end
+end
+
+--------------------------------------------------------------------------------
+local unsortedWidgets
+local doMoreYield = (Spring.Yield ~= nil)
+
+local function Yield()
+	if doMoreYield then
+		doMoreYield = Spring.Yield()
+	end
+end
+
+local zipOnly = {
+	["Widget Selector"] = "LuaUI/Widgets/widget_selector.lua",
+}
+local zipOnlyFiles = {}
+for name, filename in pairs(zipOnly) do
+	zipOnlyFiles[filename:lower()] = name
+end
+
+local function loadWidgetFiles(folder, vfsMode)
+	local fromZip = vfsMode ~= VFS.RAW
+	local widgetFiles = vfsDirList(folder, "*.lua", vfsMode)
+
+	for _, subDirectory in ipairs(vfsSubDirs(folder)) do
+		table.append(widgetFiles, vfsDirList(subDirectory, "*.lua", vfsMode))
+	end
+
+	for _, file in ipairs(widgetFiles) do
+		local gameName = not fromZip and zipOnlyFiles[(file:lower():gsub("\\", "/"))]
+
+		if gameName then
+			-- Not loaded at all, since loading runs its code before its name can be checked.
+			Spring.Echo("Ignoring user copy: " .. file .. "  (the game provides " .. gameName .. ")")
+		else
+			local widget = widgetHandler:LoadWidget(file, fromZip)
+
+			if widget then
+				table.insert(unsortedWidgets, widget)
+				Yield()
+			end
+		end
+	end
+end
+
+local function CreateSandboxedSystem()
+	local function disabledOrder()
+		error(SANDBOXED_ERROR_MSG, 2)
+	end
+	local SandboxedSpring = {}
+	for k, v in pairs(Spring) do
+		if string.find(k, "^GiveOrder") then
+			SandboxedSpring[k] = disabledOrder
+		else
+			SandboxedSpring[k] = v
+		end
+	end
+	for k, v in pairs(System) do
+		if k == "Spring" then
+			SandboxedSystem[k] = SandboxedSpring
+		else
+			SandboxedSystem[k] = v
+		end
+	end
+end
+
+function widgetHandler:Initialize()
+	widgetHandler:CreateQueuedReorderFuncs()
+	widgetHandler:HookReorderSpecialFuncs()
+	self:LoadConfigData()
+	self:SetWindowsHideInterface(Spring.GetConfigInt("WindowsHideInterface", 0) == 1)
+	self:InitWindowPause()
+
+	if self.allowUserWidgets == nil then
+		self.allowUserWidgets = true
+	end
+
+	Spring.CreateDir(LUAUI_DIRNAME .. "Config")
+
+	unsortedWidgets = {}
+
+	if self.allowUserWidgets and allowuserwidgets then
+		if not allowunitcontrolwidgets then
+			CreateSandboxedSystem()
+		end
+
+		Spring.Echo("LuaUI: Allowing User Widgets")
+		loadWidgetFiles(WIDGET_DIRNAME, VFS.RAW)
+		loadWidgetFiles(RML_WIDGET_DIRNAME, VFS.RAW)
+	else
+		Spring.Echo("LuaUI: Disallowing User Widgets")
+	end
+
+	loadWidgetFiles(WIDGET_DIRNAME, VFS.ZIP)
+	loadWidgetFiles(RML_WIDGET_DIRNAME, VFS.ZIP)
+
+	local ModuleHandler = require("modules/module_handler", nil, VFS.ZIP)
+	ModuleHandler.Register(VFS.ZIP)
+	for _, moduleWidgetDir in ipairs(ModuleHandler.WidgetDirs(VFS.ZIP)) do
+		loadWidgetFiles(moduleWidgetDir, VFS.ZIP)
+	end
+	for _, moduleWidgetDir in ipairs(ModuleHandler.RmlWidgetDirs(VFS.ZIP)) do
+		loadWidgetFiles(moduleWidgetDir, VFS.ZIP)
+	end
+
+	table.sort(unsortedWidgets, function(w1, w2)
+		local l1 = w1.whInfo.layer
+		local l2 = w2.whInfo.layer
+		if l1 ~= l2 then
+			return (l1 < l2)
+		end
+		local n1 = w1.whInfo.name
+		local n2 = w2.whInfo.name
+		local o1 = self.orderList[n1]
+		local o2 = self.orderList[n2]
+		if o1 ~= o2 then
+			return (o1 < o2)
+		else
+			return (n1 < n2)
+		end
+	end)
+
+	for _, w in ipairs(unsortedWidgets) do
+		local name = w.whInfo.name
+		local basename = w.whInfo.basename
+		local source = self.knownWidgets[name].fromZip and "mod: " or "user:"
+		Spring.Echo(string.format("Loading widget from %s  %-18s  <%s> ...", source, name, basename))
+		Yield()
+		widgetHandler:InsertWidgetRaw(w)
+	end
+
+	-- Since Initialize is run out of the normal callin wrapper by InsertWidget, we, need to reorder explicitly here.
+	widgetHandler:PerformReorders()
+
+	-- save the active widgets, and their ordering
+	self:SaveConfigData()
+end
+
+function widgetHandler:AddSpadsMessage(contents)
+	-- The canonical, agreed format is the following:
+	-- This must be called from an unsynced context, cause it needs playername and playerid and stuff
+
+	-- The game sends a lua message, which should be base64'd to prevent weird character bullshit:
+	-- Lua Message Format:
+	-- leetspeek luaspads:base64message
+	-- lu@$p@d$:ABCEDFGS==
+	-- Must contain, with triangle bracket literals <playername>[space]<contents>[space]<gameseconds>
+	-- will get parsed by barmanager, and forwarded to autohostmonitor as:
+	-- match-event <UnnamedPlayer> <LuaUI\Widgets\test_unitshape_instancing.lua/czE3YEocdDJ8bLoO5++a2A==> <35>
+	local myPlayerID = Spring.GetLocalPlayerID()
+	local myPlayerName = Spring.GetPlayerInfo(myPlayerID, false)
+	local gameSeconds = math.max(0, math.round(Spring.GetGameFrame() / 30))
+	if type(contents) == "table" then
+		contents = Json.encode(contents)
+	end
+	local rawmessage = string.format("<%s> <%s> <%d>", myPlayerName, contents, gameSeconds)
+	local b64message = "lu@$p@d$:" .. string.base64Encode(rawmessage)
+	Spring.SendLuaRulesMsg(b64message)
+end
+
+function widgetHandler:ReloadUserWidgetFromGameRaw(name)
+	local ki = self.knownWidgets[name]
+	if not ki or not vfsFileExists(ki.filename, VFS.ZIP) then
+		return
+	end
+	local w = widgetHandler:LoadWidget(ki.filename, true, ki.localsAccess, true)
+	if w then
+		widgetHandler:InsertWidgetRaw(w)
+		Spring.Echo("Reloaded from game: " .. name .. "  (user 'unit control' widgets disabled for this game)")
+	end
+	return w
+end
+
+-- Every error a widget raises is kept against its file for the rest of the session: by
+-- file rather than by name, because most of the ways loading can fail happen before the
+-- widget has told anyone its name. The same error from the same place is one entry with
+-- a count, moved to the end, rather than an entry per time - a widget re-enabled into the
+-- same crash would otherwise push everything else out. At most twenty are kept.
+--
+-- `callin` is nil for a failure to load. `stops` says this error is why the widget is not
+-- running, and `stopped` holds it until the widget next loads. The handler's `errorCount`
+-- counts every error of every widget, repeats included, so a panel can tell a new one has
+-- arrived with one comparison instead of reading anybody's log.
+function widgetHandler:RecordError(basename, callin, message, stops)
+	local log = self.errorLog[basename]
+	if not log then
+		log = { entries = {} }
+		self.errorLog[basename] = log
+	end
+
+	local entries = log.entries
+	local entry
+	for i = 1, #entries do
+		if entries[i].callin == callin and entries[i].message == message then
+			entry = table.remove(entries, i)
+			break
+		end
+	end
+	local frame = Spring.GetGameFrame()
+	if entry then
+		entry.count = entry.count + 1
+		entry.lastFrame = frame
+	else
+		entry = { callin = callin, message = message, count = 1, frame = frame, lastFrame = frame }
+	end
+	entries[#entries + 1] = entry
+	if #entries > 20 then
+		table.remove(entries, 1)
+	end
+
+	self.errorCount = self.errorCount + 1
+	if stops then
+		log.stopped = entry
+	end
+
+	return entry
+end
+
+-- Why a widget did not load, keyed by its file.
+--
+-- These used to be echoed and forgotten, which left the widget selector able to say a
+-- widget was asked for and is not running, but not why - and the reason was sitting in
+-- infolog.txt the whole time. Keyed by basename because most of the ways loading can fail
+-- happen before the widget has told anyone its name.
+local function loadFailed(basename, reason)
+	Spring.Echo("Failed to load: " .. basename .. "  (" .. reason .. ")")
+	widgetHandler:RecordError(basename, nil, reason, true)
+
+	return nil
+end
+
+-- Not a handler method. `fromZip` grants full System to anything with handler access.
+local newWidget ---@type function
+-- Prevent widgets rewriting their own fields, namely unit control flags.
+local loadedWidgets = setmetatable({}, { __mode = "k" }) ---@type table<table, boolean>
+
+function widgetHandler:LoadWidget(filename, fromZip, enableLocalsAccess, reload)
+	local basename = Basename(filename)
+	local text = vfsLoadFile(
+		filename,
+		not (self.allowUserWidgets and allowuserwidgets and not fromZip and not reload) and VFS.ZIP or VFS.RAW_FIRST
+	)
+	if text == nil then
+		return loadFailed(basename, "missing file: " .. filename)
+	end
+
+	if enableLocalsAccess then
+		-- enableLocalsAccess makes it so local variables within the widget can be accessed as if they were globals (as
+		-- opposed to not being able to access them at all from outside the widget). This is accomplished by loading the
+		-- widget with an additional code snippet to list all of the local variables, getting that result, and then
+		-- loading again with a code snippet that sets up external access to those variables.
+		localsAccess = localsAccess or require("common/testing/locals_access")
+
+		local textWithLocalsDetector = text .. localsAccess.localsDetectorString
+
+		local chunk, err = loadstring(textWithLocalsDetector, filename)
+		if chunk == nil then
+			return loadFailed(basename, err)
+		end
+
+		local widget = newWidget(widgetHandler, enableLocalsAccess, fromZip)
+		setfenv(chunk, widget)
+		local success, err = pcall(chunk)
+		if not success then
+			return loadFailed(basename, err)
+		end
+		if err == false then
+			return nil -- widget asked for a silent death
+		end
+
+		local localsNames = err
+
+		text = text .. localsAccess.generateLocalsAccessStr(localsNames)
+	end
+
+	local chunk, err = loadstring(text, filename)
+	if chunk == nil then
+		return loadFailed(basename, err)
+	end
+
+	local widget, canControlUnits = newWidget(widgetHandler, enableLocalsAccess, fromZip)
+	setfenv(chunk, widget)
+	local success, err = pcall(chunk)
+	if not success then
+		return loadFailed(basename, err)
+	end
+	if err == false then
+		return nil -- widget asked for a silent death
+	end
+
+	if enableLocalsAccess then
+		setmetatable(widget, localsAccess.generateLocalsAccessMetatable(getmetatable(widget)))
+	end
+
+	self:FinalizeWidget(widget, filename, basename)
+	local name = widget.whInfo.name
+
+	if zipOnly[name] and not fromZip then
+		Spring.Echo("Ignoring user copy: " .. filename .. "  (the game provides " .. name .. ")")
+		return nil
+	end
+
+	-- Only the game gets to hide a widget: a hidden one always loads and cannot be disabled.
+	local hidden = fromZip and widget.whInfo.hidden or false
+
+	if fromZip and basename == SELECTOR_BASENAME then
+		self.orderList[name] = 1 -- always load the widget selector
+	elseif hidden then
+		self.orderList[name] = 1 -- hidden widgets back other widgets, so they always load
+	end
+
+	err = self:ValidateWidget(widget)
+	if err then
+		return loadFailed(basename, err)
+	end
+
+	if widget.GetInfo == nil then
+		-- Do not keep widgets known but unregistered (active, no order entry)
+		return loadFailed(basename, "no GetInfo() call")
+	end
+
+	local knownInfo = self.knownWidgets[name]
+	if knownInfo and not reload then
+		if knownInfo.active then
+			return loadFailed(basename, "duplicate name")
+		end
+	else
+		-- create a knownInfo table
+		knownInfo = {}
+		knownInfo.desc = widget.whInfo.desc
+		knownInfo.author = widget.whInfo.author
+		knownInfo.basename = widget.whInfo.basename
+		knownInfo.filename = widget.whInfo.filename
+		knownInfo.fromZip = fromZip
+		knownInfo.hidden = hidden
+		-- Whether the widget ships switched on. Kept here because this is the only place it is
+		-- seen for a widget that ends up not being loaded: whInfo belongs to the instance, and
+		-- a widget that is off has no instance.
+		knownInfo.enabled = widget.whInfo.enabled
+		-- And whether it draws through RmlUi, which nothing else records. Read out of the
+		-- source, because where the file sits does not answer it: most RmlUi widgets live
+		-- under LuaUI/RmlWidgets but a player's own can sit anywhere and still use the API.
+		-- Matched on the API being reached for rather than the word appearing, so a widget
+		-- that only mentions RmlUi in a comment is not mistaken for one.
+		knownInfo.rml = string.find(text, "RmlUi%s*[%.%[]") ~= nil or string.find(text, "not%s+RmlUi") ~= nil
+		-- And what it shares with other widgets through WG. The source is in hand here, and a source
+		-- the reading trips over must not stop the widget from loading.
+		if widgetDependencies then
+			local ok, deps = pcall(widgetDependencies.scan, text, vfsLoadFile)
+			knownInfo.deps = ok and deps or nil
+		end
+		self.knownWidgets[name] = knownInfo
+		self.knownCount = self.knownCount + 1
+		self.knownChanged = true
+	end
+	knownInfo.active = true
+	knownInfo.localsAccess = enableLocalsAccess
+
+	-- Enabling
+	local order = self.orderList[name]
+	if order then
+		if order <= 0 then
+			order = nil
+		end
+	else
+		if widget.whInfo.enabled and (knownInfo.fromZip or self.allowUserWidgets) then
+			order = 12345
+		end
+	end
+
+	if order then
+		self.orderList[name] = order
+	else
+		self.orderList[name] = 0
+		self.knownWidgets[name].active = false
+		return nil
+	end
+
+	-- user widgets may not access widgetHandler
+	-- fixme: remove the or true part
+	-- Granted last, so a widget refused above never holds the real handler.
+	if widget.whInfo.handler then
+		if fromZip or true then
+			widget.widgetHandler = self
+		else
+			self.knownWidgets[name].active = false
+			return loadFailed(basename, "user widgets may not access widgetHandler")
+		end
+	end
+
+	if not fromZip then
+		local md5 = VFS.CalculateHash(text, 0)
+		if widgetHandler.widgetHashes[md5] == nil then
+			widgetHandler.widgetHashes[md5] = filename
+		end
+	end
+
+	-- load the config data
+	local config = self.configData[name]
+	if widget.SetConfigData and config then
+		widget:SetConfigData(config)
+	end
+
+	-- It loaded, so whatever stopped it last time no longer is. What it raised stays in the
+	-- log: a widget that crashed and came back is still worth being able to look into.
+	local log = self.errorLog[basename]
+	if log then
+		log.stopped = nil
+	end
+
+	loadedWidgets[widget] = canControlUnits and true or false
+
+	return widget
+end
+
+local WidgetMeta = {
+	__index = System,
+	__metatable = true,
+}
+
+local SandboxedWidgetMeta = {
+	__index = SandboxedSystem,
+	__metatable = true,
+}
+
+newWidget = function(self, enableLocalsAccess, fromZip, filename)
+	tracy.ZoneBeginN("W:NewWidget")
+	local widget = {}
+	local canControlUnits = fromZip or allowunitcontrolwidgets
+
+	if enableLocalsAccess then
+		local systemRef = canControlUnits and System or SandboxedSystem
+		-- copy the system calls into the widget table
+		for k, v in pairs(systemRef) do
+			widget[k] = v
+		end
+	else
+		local metaRef = canControlUnits and WidgetMeta or SandboxedWidgetMeta
+		-- use metatable redirection
+		setmetatable(widget, metaRef)
+	end
+
+	widget.WG = self.WG -- the shared table
+	widget.widget = widget -- easy self referencing
+
+	-- wrapped calls (closures)
+	widget.widgetHandler = {}
+	local wh = widget.widgetHandler
+	widget.canControlUnits = canControlUnits
+	widget.include = function(f)
+		return include(f, widget)
+	end
+	wh.RaiseWidget = function(_)
+		self:RaiseWidget(widget)
+	end
+	wh.LowerWidget = function(_)
+		self:LowerWidget(widget)
+	end
+	wh.RemoveWidget = function(_)
+		self:RemoveWidget(widget)
+	end
+	wh.GetCommands = function(_)
+		return self.commands
+	end
+	wh.GetViewSizes = function(_)
+		return self:GetViewSizes()
+	end
+	wh.GetHourTimer = function(_)
+		return self:GetHourTimer()
+	end
+	wh.IsMouseOwner = function(_)
+		return (self.mouseOwner == widget)
+	end
+	wh.DisownMouse = function(_)
+		if self.mouseOwner == widget then
+			self.mouseOwner = nil
+		end
+	end
+	wh.OwnText = function(_)
+		if self.textOwner then
+			return false
+		end
+
+		self.textOwner = widget
+
+		return true
+	end
+	wh.DisownText = function(_)
+		if self.textOwner == widget then
+			self.textOwner = nil
+
+			return true
+		else
+			return false
+		end
+	end
+
+	wh.UpdateCallIn = function(_, name)
+		self:UpdateWidgetCallIn(name, widget)
+	end
+	wh.RemoveCallIn = function(_, name)
+		self:RemoveWidgetCallIn(name, widget)
+	end
+	wh.RegisterUnitCommand = function(_, cmdID)
+		self:RegisterUnitCommand(widget, cmdID)
+	end
+
+	wh.AddAction = function(_, cmd, func, data, types)
+		return self.actionHandler:AddAction(widget, cmd, func, data, types)
+	end
+	wh.RemoveAction = function(_, cmd, types)
+		return self.actionHandler:RemoveAction(widget, cmd, types)
+	end
+
+	wh.RegisterGlobal = function(_, name, value)
+		return self:RegisterGlobal(widget, name, value)
+	end
+	wh.DeregisterGlobal = function(_, name)
+		return self:DeregisterGlobal(widget, name)
+	end
+	wh.SetGlobal = function(_, name, value)
+		return self:SetGlobal(widget, name, value)
+	end
+
+	-- Modal windows (see the "Modal windows" block further down)
+	wh.RegisterModalWindow = function(_, isOpen)
+		return self:RegisterModalWindow(widget, isOpen)
+	end
+	wh.DeregisterModalWindow = function(_)
+		return self:DeregisterModalWindow(widget)
+	end
+	wh.IsModalActive = function(_)
+		return self:IsModalActive()
+	end
+	wh.ModalAllows = function(_, owner)
+		return self:ModalAllows(owner)
+	end
+	wh.GetModalRevision = function(_)
+		return self:GetModalRevision()
+	end
+	wh.SetWindowsHideInterface = function(_, enabled)
+		return self:SetWindowsHideInterface(enabled)
+	end
+	wh.SetWindowsPauseGame = function(_, enabled)
+		return self:SetWindowsPauseGame(enabled)
+	end
+	wh.HideInterface = function(_, reason, keep)
+		return self:HideInterface(reason, keep)
+	end
+	wh.ShowInterface = function(_, reason)
+		return self:ShowInterface(reason)
+	end
+	wh.IsInterfaceHidden = function(_)
+		return self:IsInterfaceHidden()
+	end
+	tracy.ZoneEnd()
+	return widget, canControlUnits
+end
+
+function widgetHandler:FinalizeWidget(widget, filename, basename)
+	local wi = {}
+
+	wi.filename = filename
+	wi.basename = basename
+	if widget.GetInfo == nil then
+		wi.name = basename
+		wi.layer = 0
+	else
+		local info = widget:GetInfo()
+		wi.name = info.name or basename
+		wi.layer = info.layer or 0
+		wi.desc = info.desc or ""
+		wi.author = info.author or ""
+		wi.license = info.license or ""
+		wi.enabled = info.enabled or false
+		wi.hidden = info.hidden or false
+		wi.modalExempt = info.modalExempt or false
+		wi.unsafe = info.unsafe or false
+		wi.depends = info.depends
+		wi.control = info.control or false
+		wi.handler = info.handler or false
+	end
+
+	widget.whInfo = {} --  a proxy table
+	local mt = {
+		__index = wi,
+		__newindex = function()
+			error("whInfo tables are read-only")
+		end,
+		__metatable = "protected",
+	}
+	setmetatable(widget.whInfo, mt)
+	-- cache tracy zone name strings to avoid per-frame string allocation. Saves 0.5us per tracy call, (1 us -> 0.5us)
+	if tracy then
+		widget._tracyUpdateName = "W:Update:" .. wi.name
+		widget._tracyViewResizeName = "W:ViewResize:" .. wi.name
+		widget._tracyDrawScreenName = "W:DrawScreen:" .. wi.name
+		widget._tracyDrawGenesisName = "W:DrawGenesis:" .. wi.name
+		widget._tracyDrawWorldName = "W:DrawWorld:" .. wi.name
+		widget._tracyDrawWorldPreUnitName = "W:DrawWorldPreUnit:" .. wi.name
+		widget._tracyDrawScreenEffectsName = "W:DrawScreenEffects:" .. wi.name
+		widget._tracyDrawScreenPostName = "W:DrawScreenPost:" .. wi.name
+		widget._tracyGameStartName = "W:GameStart:" .. wi.name
+		widget._tracyPlayerChangedName = "W:PlayerChanged:" .. wi.name
+		widget._tracyGameFrameName = "W:GameFrame:" .. wi.name
+		widget._tracyGameFramePostName = "W:GameFramePost:" .. wi.name
+		widget._tracyVisibleUnitsChangedName = "W:VisibleUnitsChanged:" .. wi.name
+		widget._tracyCommandNotifyName = "W:CommandNotify:" .. wi.name
+		widget._tracyRecvLuaMsgName = "W:RecvLuaMsg:" .. wi.name
+	end
+end
+
+function widgetHandler:ValidateWidget(widget)
+	if widget.GetTooltip and not widget.IsAbove then
+		return "Widget has GetTooltip() but not IsAbove()"
+	end
+	return nil
+end
+
+--------------------------------------------------------------------------------
+--------------------------------------------------------------------------------
+
+local function widgetFailure(w, funcName, errorMsg)
+	local name = w.whInfo.name
+	-- Kept against the widget as well as said, and before anything below can reload it: the
+	-- log is how the widget selector shows what went wrong once the line has scrolled out of
+	-- the console. Shutdown is the one callin whose failure does not take the widget down.
+	widgetHandler:RecordError(w.whInfo.basename, funcName, tostring(errorMsg), funcName ~= "Shutdown")
+	local errorBase = "Error"
+	if funcName ~= "Shutdown" then
+		widgetHandler:RemoveWidget(w)
+		if not loadedWidgets[w] and errorMsg:find(SANDBOXED_ERROR_MSG) then
+			errorBase = "Sandbox error"
+			widgetHandler:ReloadUserWidgetFromGame(name)
+		end
+	else
+		Spring.Echo("Error in Shutdown()")
+	end
+	Spring.Echo(errorBase .. " in " .. funcName .. "(): " .. tostring(errorMsg))
+	Spring.Echo("Removed widget: " .. name)
+	return nil
+end
+
+local function SafeWrapFuncNoGL(func, funcName)
+	return function(w, ...)
+		-- New method avoids needless table creation, but is limited to at most 2 return values per callin!
+		local r1, r2, r3 = pcall(func, w, ...)
+		if r1 then
+			return r2, r3
+		else
+			return widgetFailure(w, funcName, r2)
+		end
+	end
+end
+
+local function SafeWrapFuncGL(func, funcName)
+	return function(w, ...)
+		glPushAttrib(GL.ALL_ATTRIB_BITS)
+		glPopAttrib()
+		local r1, r2, r3 = pcall(func, w, ...)
+		if r1 then
+			return r2, r3
+		else
+			return widgetFailure(w, funcName, r2)
+		end
+	end
+end
+
+local function SafeWrapFunc(func, funcName)
+	if not SAFEDRAW then
+		return SafeWrapFuncNoGL(func, funcName)
+	else
+		if string.sub(funcName, 1, 4) ~= "Draw" then
+			return SafeWrapFuncNoGL(func, funcName)
+		else
+			return SafeWrapFuncGL(func, funcName)
+		end
+	end
+end
+
+local function SafeWrapWidget(widget)
+	if SAFEWRAP <= 0 then
+		return
+	elseif SAFEWRAP == 1 then
+		if widget.whInfo.unsafe then
+			Spring.Echo("LuaUI: loaded unsafe widget: " .. widget.whInfo.name)
+			return
+		end
+	end
+
+	for _, ciName in ipairs(callInLists) do
+		if widget[ciName] then
+			widget[ciName] = SafeWrapFunc(widget[ciName], ciName)
+		end
+	end
+
+	if widget.Initialize then
+		widget.Initialize = SafeWrapFunc(widget.Initialize, "Initialize")
+	end
+end
+
+--------------------------------------------------------------------------------
+
+local function ArrayInsert(t, f, w)
+	if f then
+		local layer = w.whInfo.layer
+		local index = 1
+		for i, v in ipairs(t) do
+			if v == w then
+				return -- already in the table
+			end
+			if layer >= v.whInfo.layer then
+				index = i + 1
+			end
+		end
+		table.insert(t, index, w)
+	end
+end
+
+---Removes all elements equal to value from given array.
+---@generic V
+---@param t V[]
+---@param value V
+local function ArrayRemove(t, value)
+	for i = #t, 1, -1 do
+		if t[i] == value then
+			table.remove(t, i)
+		end
+	end
+end
+
+--------------------------------------------------------------------------------
+--- Safe reordering
+
+-- Since we are traversing lists, some of the widgetHandler api would be dangerous to use.
+--
+-- We will queue all the dangerous methods to process after callin loop finishes iterating.
+-- The 'real' methods have 'Raw' appended to them, and are unsafe to use unless you know what
+-- you are doing.
+
+local reorderQueue = {}
+local reorderNeeded = false
+local reorderFuncs = {}
+local callinDepth = 0
+
+function widgetHandler:HookReorderSpecialFuncs()
+	-- Methods that need manual PerformReorders calls because of not
+	-- being wrapped by UpdateCallIns.
+	self:HookReorderPost("DrawScreen", true)
+	self:HookReorderPost("Update", true)
+	self:HookReorderPost("MouseMove")
+	self:HookReorderPost("MouseRelease")
+	self:HookReorderPost("ConfigureLayout")
+end
+
+function widgetHandler:HookReorderPost(name, topMethod)
+	-- Add callinDepth updating and PerformReorders to methods not getting it through UpdateCallIns.
+	-- Can only be used for methods returning just one result.
+	-- We define some methods to be topMethod, those will hard set the callinDepth as a consistency
+	-- measure.
+	local func = self[name]
+	if not func or not type(func) == "function" then
+		Spring.Log("barwidgets.lua", LOG.WARNING, name .. " does not exist or isn't a function")
+		return
+	end
+	if self[name .. "Raw"] then
+		Spring.Log("barwidgets.lua", LOG.WARNING, name .. "Raw already exists")
+		return
+	end
+	self[name .. "Raw"] = func
+	self[name] = function(...)
+		callinDepth = topMethod and 1 or callinDepth + 1
+		local res = func(...)
+		callinDepth = topMethod and 0 or callinDepth - 1
+
+		if reorderNeeded and callinDepth == 0 then
+			self:PerformReorders()
+		end
+		return res
+	end
+end
+
+function widgetHandler:CreateQueuedReorderFuncs()
+	-- This will create an array with linked Raw methods so we can find them by index.
+	-- It will also create the widgetHandler usual api queueing the calls.
+	local reorderFuncNames = {
+		"InsertWidget",
+		"RemoveWidget",
+		"EnableWidget",
+		"DisableWidget",
+		"ReloadUserWidgetFromGame",
+		"ToggleWidget",
+		"LowerWidget",
+		"RaiseWidget",
+		"UpdateWidgetCallIn",
+		"RemoveWidgetCallIn",
+	}
+	local queueReorder = widgetHandler.QueueReorder
+
+	for idx, name in ipairs(reorderFuncNames) do
+		-- linked method index
+		reorderFuncs[#reorderFuncs + 1] = widgetHandler[name .. "Raw"]
+
+		-- widgetHandler api
+		widgetHandler[name] = function(s, ...)
+			queueReorder(s, idx, ...)
+		end
+	end
+end
+
+function widgetHandler:QueueReorder(methodIndex, ...)
+	reorderQueue[#reorderQueue + 1] = { methodIndex, ... }
+	reorderNeeded = true
+end
+
+function widgetHandler:PerformReorder(methodIndex, ...)
+	reorderFuncs[methodIndex](self, ...)
+end
+
+function widgetHandler:PerformReorders()
+	-- Reset and store the list so we can support nested reorderings
+	reorderNeeded = false
+	local nextReorder = reorderQueue
+	reorderQueue = {}
+	-- Process the reorder queue
+	for _, elmts in ipairs(nextReorder) do
+		self:PerformReorder(unpack(elmts))
+	end
+	-- Check for further reordering
+	if reorderNeeded then
+		self:PerformReorders()
+	end
+end
+
+--------------------------------------------------------------------------------
+--- Unsafe insert/remove
+
+function widgetHandler:InsertWidgetRaw(widget)
+	if widget == nil then
+		return
+	end
+	local canControlUnits = loadedWidgets[widget]
+	if canControlUnits == nil then
+		Spring.Echo("Blocked loading: a widget that was not loaded from a file")
+		return
+	end
+	if self:FindWidget(widget.whInfo.name) then
+		Spring.Echo("Blocked loading: " .. widget.whInfo.name .. "  (already running)")
+		return
+	end
+	if not Platform.check(widget.whInfo.depends) then
+		local name = widget.whInfo.name
+		if self.knownWidgets[name] then
+			self.knownWidgets[name].active = false
+		end
+		Spring.Echo("Missing capabilities:  " .. name .. ". Disabling.")
+		self:RecordError(widget.whInfo.basename, nil, "missing capabilities", true)
+		return
+	end
+	-- Gracefully ignore/reload good control widgets advertising themselves as such, if user 'unit control' widgets disabled.
+	if widget.whInfo.control and not canControlUnits then
+		local name = widget.whInfo.name
+		if not self:ReloadUserWidgetFromGameRaw(name) then
+			if self.knownWidgets[name] then
+				self.knownWidgets[name].active = false
+			end
+			Spring.Echo("Blocked loading: " .. name .. "  (user 'unit control' widgets disabled for this game)")
+			self:RecordError(
+				widget.whInfo.basename,
+				nil,
+				"user 'unit control' widgets are disabled for this game",
+				true
+			)
+		end
+		return
+	end
+
+	SafeWrapWidget(widget)
+
+	self:ApplyModalExempt(widget)
+
+	ArrayInsert(self.widgets, true, widget)
+	for _, listname in ipairs(callInLists) do
+		local func = widget[listname]
+		if type(func) == "function" then
+			ArrayInsert(self[listname .. "List"], func, widget)
+		end
+	end
+	self:UpdateCallIns()
+
+	if widget.Initialize then
+		widget:Initialize()
+	end
+end
+
+function widgetHandler:RemoveWidgetRaw(widget)
+	if widget == nil or widget.whInfo == nil then
+		return
+	end
+	if not Platform.check(widget.whInfo.depends) then
+		return
+	end
+
+	if self.textOwner == widget then
+		self.textOwner = nil
+	end
+
+	-- A refused widget can have queued its own removal and would write over a running one.
+	if table.getKeyOf(self.widgets, widget) then
+		local name = widget.whInfo.name
+		if widget.GetConfigData then
+			self.configData[name] = widget:GetConfigData()
+		end
+		self.knownWidgets[name].active = false
+		if widget.Shutdown then
+			widget:Shutdown()
+		end
+	end
+	ArrayRemove(self.widgets, widget)
+	self:ForgetModalWidget(widget)
+	self:RemoveWidgetGlobals(widget)
+	self.actionHandler:RemoveWidgetActions(widget)
+	for _, listname in ipairs(callInLists) do
+		ArrayRemove(self[listname .. "List"], widget)
+	end
+	self:UpdateCallIns()
+end
+
+--------------------------------------------------------------------------------
+
+function widgetHandler:UpdateCallIn(name)
+	local listName = name .. "List"
+	if isHeadless and headlessDisabledCallIns[name] then
+		_G[name] = nil
+		Script.UpdateCallIn(name)
+		return
+	end
+	if name == "Update" or name == "DrawScreen" then
+		return
+	end
+	if
+		#self[listName] > 0
+		or not flexCallInMap[name]
+		or (name == "GotChatMsg" and actionHandler.HaveChatAction())
+		or (name == "RecvFromSynced" and actionHandler.HaveSyncAction())
+	then
+		-- always assign these call-ins
+		local selffunc = self[name]
+
+		-- max two return parameters for top level callins!
+		_G[name] = function(...)
+			callinDepth = callinDepth + 1
+
+			local res1, res2 = selffunc(self, ...)
+
+			callinDepth = callinDepth - 1
+
+			if reorderNeeded and callinDepth == 0 then
+				self:PerformReorders()
+			end
+
+			return res1, res2
+		end
+	else
+		_G[name] = nil
+	end
+	Script.UpdateCallIn(name)
+end
+
+function widgetHandler:UpdateWidgetCallInRaw(name, w)
+	local listName = name .. "List"
+	local ciList = self[listName]
+	if ciList then
+		local func = w[name]
+		if type(func) == "function" then
+			ArrayInsert(ciList, func, w)
+		else
+			ArrayRemove(ciList, w)
+		end
+		self:UpdateCallIn(name)
+	else
+		Spring.Echo("UpdateWidgetCallIn: bad name: " .. name)
+	end
+end
+
+function widgetHandler:RemoveWidgetCallInRaw(name, w)
+	local listName = name .. "List"
+	local ciList = self[listName]
+	if ciList then
+		ArrayRemove(ciList, w)
+		self:UpdateCallIn(name)
+	else
+		Spring.Echo("RemoveWidgetCallIn: bad name: " .. name)
+	end
+end
+
+function widgetHandler:UpdateCallIns()
+	for _, name in ipairs(callInLists) do
+		self:UpdateCallIn(name)
+	end
+end
+
+--------------------------------------------------------------------------------
+
+function widgetHandler:IsWidgetKnown(name)
+	return self.knownWidgets[name] and true or false
+end
+
+function widgetHandler:ForgetWidget(name)
+	if not self:IsWidgetKnown(name) then
+		return
+	end
+	local ki = self.knownWidgets[name]
+	local md5 = ki and table.getKeyOf(self.widgetHashes, ki.filename)
+	if md5 ~= nil then
+		self.widgetHashes[md5] = nil
+	end
+	self.knownWidgets[name] = nil
+	self.knownCount = self.knownCount - 1
+	self.knownChanged = true
+end
+
+function widgetHandler:EnableWidgetRaw(name, enableLocalsAccess)
+	local ki = self.knownWidgets[name]
+	if not ki then
+		Spring.Echo("EnableWidget(), could not find widget: " .. tostring(name))
+		return false
+	end
+	if not ki.active then
+		Spring.Echo("Loading:  " .. ki.filename .. (enableLocalsAccess and " (with locals)" or ""))
+		local order = widgetHandler.orderList[name]
+		if not order or order <= 0 then
+			self.orderList[name] = 1
+		end
+		local w = self:LoadWidget(ki.filename, ki.fromZip, enableLocalsAccess)
+		if not w then
+			return false
+		end
+		self:InsertWidgetRaw(w)
+		self:SaveConfigData()
+	end
+	return true
+end
+
+function widgetHandler:DisableWidgetRaw(name)
+	local ki = self.knownWidgets[name]
+	if not ki then
+		Spring.Echo("DisableWidget(), could not find widget: " .. tostring(name))
+		return false
+	end
+	if ki.hidden then
+		return false -- hidden widgets back other widgets; disabling one breaks them with no way back
+	end
+	if ki.active then
+		local w = self:FindWidget(name)
+		if not w then
+			return false
+		end
+		Spring.Echo("Removed:  " .. ki.filename)
+		self:RemoveWidgetRaw(w) -- deactivate
+	elseif (self.orderList[name] or 0) <= 0 then
+		return true
+	end
+	self.orderList[name] = 0 -- disable
+	self:SaveConfigData()
+	return true
+end
+
+function widgetHandler:ToggleWidgetRaw(name)
+	local ki = self.knownWidgets[name]
+	if not ki then
+		Spring.Echo("ToggleWidget(), could not find widget: " .. tostring(name))
+		return
+	end
+	if ki.active or self.orderList[name] > 0 then
+		return self:DisableWidgetRaw(name)
+	end
+	return self:EnableWidgetRaw(name)
+end
+
+--------------------------------------------------------------------------------
+
+local function FindWidgetIndex(t, w)
+	for k, v in ipairs(t) do
+		if v == w then
+			return k
+		end
+	end
+	return nil
+end
+
+local function FindLowestIndex(t, i, layer)
+	for x = (i - 1), 1, -1 do
+		if t[x].whInfo.layer < layer then
+			return x + 1
+		end
+	end
+	return 1
+end
+
+function widgetHandler:RaiseWidgetRaw(widget)
+	if widget == nil then
+		return
+	end
+	local function Raise(t, f, w)
+		if f == nil then
+			return
+		end
+		local i = FindWidgetIndex(t, w)
+		if i == nil then
+			return
+		end
+		local n = FindLowestIndex(t, i, w.whInfo.layer)
+		if n and n < i then
+			table.remove(t, i)
+			table.insert(t, n, w)
+		end
+	end
+	Raise(self.widgets, true, widget)
+	for _, listname in ipairs(callInLists) do
+		Raise(self[listname .. "List"], widget[listname], widget)
+	end
+end
+
+local function FindHighestIndex(t, i, layer)
+	local ts = #t
+	for x = (i + 1), ts do
+		if t[x].whInfo.layer > layer then
+			return (x - 1)
+		end
+	end
+	return ts
+end
+
+function widgetHandler:LowerWidgetRaw(widget)
+	if widget == nil then
+		return
+	end
+	local function Lower(t, f, w)
+		if f == nil then
+			return
+		end
+		local i = FindWidgetIndex(t, w)
+		if i == nil then
+			return
+		end
+		local n = FindHighestIndex(t, i, w.whInfo.layer)
+		if n and n > i then
+			table.insert(t, n + 1, w)
+			table.remove(t, i)
+		end
+	end
+	Lower(self.widgets, true, widget)
+	for _, listname in ipairs(callInLists) do
+		Lower(self[listname .. "List"], widget[listname], widget)
+	end
+end
+
+function widgetHandler:FindWidget(name)
+	if type(name) ~= "string" then
+		return nil
+	end
+	for k, v in ipairs(self.widgets) do
+		if name == v.whInfo.name then
+			return v, k
+		end
+	end
+	return nil
+end
+
+--------------------------------------------------------------------------------
+--------------------------------------------------------------------------------
+--
+--  Global var/func management
+--
+
+function widgetHandler:RegisterGlobal(owner, name, value)
+	if name == nil or _G[name] or self.globals[name] or CallInsMap[name] then
+		return false
+	end
+	_G[name] = value
+	self.globals[name] = owner
+	return true
+end
+
+function widgetHandler:DeregisterGlobal(owner, name)
+	if name == nil then
+		return false
+	end
+	_G[name] = nil
+	self.globals[name] = nil
+	return true
+end
+
+function widgetHandler:SetGlobal(owner, name, value)
+	if name == nil or self.globals[name] ~= owner then
+		return false
+	end
+	_G[name] = value
+	return true
+end
+
+function widgetHandler:RemoveWidgetGlobals(owner)
+	local count = 0
+	for name, o in pairs(self.globals) do
+		if o == owner then
+			_G[name] = nil
+			self.globals[name] = nil
+			count = count + 1
+		end
+	end
+	return count
+end
+
+--------------------------------------------------------------------------------
+--------------------------------------------------------------------------------
+--
+--  Helper facilities
+--
+
+local hourTimer = 0
+
+function widgetHandler:GetHourTimer()
+	return hourTimer
+end
+
+function widgetHandler:GetViewSizes()
+	return self.xViewSize, self.yViewSize
+end
+
+function widgetHandler:ConfigLayoutHandler(data)
+	ConfigLayoutHandler(data)
+end
+
+--------------------------------------------------------------------------------
+--------------------------------------------------------------------------------
+--
+--  The call-in distribution routines
+--
+
+function widgetHandler:Shutdown()
+	-- record if we will allow user widgets on next load
+	if self.__allowUserWidgets ~= nil then
+		self.allowUserWidgets = self.__allowUserWidgets
+	end
+
+	-- save config. SaveConfigData knows about the two reset flags, so a widget's own
+	-- Shutdown calling it below cannot put back what a reset just took out.
+	self:SaveConfigData()
+	self:SaveWindowPause()
+
+	for _, w in ipairs(self.ShutdownList) do
+		w:Shutdown()
+	end
+	return
+end
+
+function widgetHandler:BlankOut()
+	for _, w in ipairs(self.ShutdownList) do
+		w:Shutdown()
+	end
+end
+
+--------------------------------------------------------------------------------
+--
+--  Modal windows
+--
+--  Optional behaviour (springsetting "WindowsHideInterface", default off): while one
+--  of the big central windows is open, the rest of the screen interface is neither
+--  drawn nor clickable, so the window is the only thing the player can interact with.
+--
+--  In singleplayer and replays an open window (or the lobby overlay) also pauses the
+--  game (springsetting "WindowsPauseGame", default on) until the last one closes. A
+--  pause the player made or lifted themselves in the meantime is left alone.
+--
+--  A window widget opts in from its Initialize with an is-open predicate:
+--      widgetHandler:RegisterModalWindow(function() return show end)
+--  (widgets with handler = true get the real handler, so they pass themselves first:
+--   widgetHandler:RegisterModalWindow(widget, function() return show end))
+--
+--  A widget that must stay visible and usable regardless declares it in GetInfo:
+--      modalExempt = true,
+--
+--  Filtered while a window is open: DrawScreen, KeyPress, TextInput, MousePress,
+--  MouseWheel, IsAbove and GetTooltip, and a MousePress nothing claimed is swallowed
+--  so clicks never reach the engine (no unit orders under an open window).
+--  Deliberately not filtered: KeyRelease/MouseRelease (a hidden widget must still see
+--  the release of a press it got before the window opened), Update, the world and
+--  effects draw passes, and the action handler, so keybinds keep working.
+--
+--  Registered windows stay in the allowed set while closed, so a window that closes
+--  while another is open can still run its own cleanup frame.
+--
+--  The same hiding can also be asked for outright, with no window involved and
+--  regardless of the springsetting, for a cutscene or a tool:
+--      widgetHandler:HideInterface("cutscene")             -- keeps the menu buttons
+--      widgetHandler:HideInterface("cutscene", {"Chat"})   -- keeps only chat
+--      widgetHandler:HideInterface("cutscene", {})         -- keeps nothing
+--      widgetHandler:ShowInterface("cutscene")
+--  Requests are named so two callers cannot switch each other off, and the
+--  interface returns once the last one is released.
+--
+local modalWindows = {} -- widget -> is-open predicate
+local modalExempt = {} -- widget -> true
+local modalAllowed = {} -- widget -> true (exempt widgets and registered windows)
+local modalActive = false
+local modalRevision = 0
+local modalEnabled = false
+local modalConfigTimer = 0
+local MODAL_CONFIG_INTERVAL = 1 -- seconds between config re-reads (picks up /set)
+
+-- pausing while a window is open, see UpdateWindowPause
+local windowPauseEnabled = true
+local windowPauseAllowed = false -- singleplayer or a replay: nobody else to pause for
+local windowPauseHeld = false -- the open windows have paused the game, or found it paused
+local windowPauseOwned = false -- they paused it, so closing them resumes it
+
+-- The same hiding, asked for outright rather than driven by an open window: for a
+-- cutscene, a screenshot mode, an editor. Requests are named so two callers cannot
+-- switch each other off, and each names the widgets it wants kept. Unlike the window
+-- case this ignores the springsetting: a caller that asks for it means it.
+local interfaceHiddenReasons = {} -- reason -> set of widget names to keep
+local interfaceHidden = false
+local interfaceAllowedNames = {} -- union of the names every active reason keeps
+-- what a caller gets when it names nothing: the menu buttons, so there is always a
+-- way back out. Pass an explicit (possibly empty) list to keep something else.
+local DEFAULT_INTERFACE_ALLOW = { "Top Bar Buttons" }
+
+-- The single question every filtered call-in asks. Kept cheap: two upvalue reads
+-- when nothing is hiding anything.
+local function allowedWidget(widget)
+	if interfaceHidden then
+		return interfaceAllowedNames[widget.whInfo.name] == true
+	end
+	return (not modalActive) or (modalAllowed[widget] == true)
+end
+
+local function ModalAllowWidget(widget, allowed)
+	if (modalAllowed[widget] or false) ~= allowed then
+		modalAllowed[widget] = allowed or nil
+		modalRevision = modalRevision + 1
+	end
+end
+
+function widgetHandler:RegisterModalWindow(widget, isOpen)
+	if type(isOpen) ~= "function" then
+		Spring.Log("barwidgets.lua", LOG.ERROR, "RegisterModalWindow: expected an is-open function")
+		return false
+	end
+	modalWindows[widget] = isOpen
+	ModalAllowWidget(widget, true)
+	return true
+end
+
+function widgetHandler:DeregisterModalWindow(widget)
+	modalWindows[widget] = nil
+	ModalAllowWidget(widget, modalExempt[widget] == true)
+end
+
+-- Called from InsertWidgetRaw/RemoveWidgetRaw, which are defined above this block and
+-- so reach the state through the handler rather than as upvalues.
+function widgetHandler:ApplyModalExempt(widget)
+	if widget.whInfo and widget.whInfo.modalExempt then
+		modalExempt[widget] = true
+		ModalAllowWidget(widget, true)
+	end
+end
+
+function widgetHandler:ForgetModalWidget(widget)
+	modalWindows[widget] = nil
+	modalExempt[widget] = nil
+	ModalAllowWidget(widget, false)
+end
+
+function widgetHandler:IsModalActive()
+	return modalActive
+end
+
+local function rebuildInterfaceAllowed()
+	local hidden = false
+	local names = {}
+	for _, allow in pairs(interfaceHiddenReasons) do
+		hidden = true
+		for name in pairs(allow) do
+			names[name] = true
+		end
+	end
+	interfaceAllowedNames = names
+	interfaceHidden = hidden
+	-- cached visibility elsewhere (the guishader stencil) has to be rebuilt
+	modalRevision = modalRevision + 1
+end
+
+---Hide every widget except the ones named, until the same reason is released.
+---@param reason string caller-chosen key; pass the same one to ShowInterface
+---@param keep string[]? widget names to keep drawing and clickable.
+---Defaults to the menu buttons; pass {} to keep nothing at all.
+function widgetHandler:HideInterface(reason, keep)
+	if type(reason) ~= "string" then
+		Spring.Log("barwidgets.lua", LOG.ERROR, "HideInterface: expected a reason name")
+		return false
+	end
+	local names = {}
+	for _, name in ipairs(keep or DEFAULT_INTERFACE_ALLOW) do
+		names[name] = true
+	end
+	interfaceHiddenReasons[reason] = names
+	rebuildInterfaceAllowed()
+	return true
+end
+
+---Release one reason. The interface comes back once no reason is left.
+---@param reason string
+function widgetHandler:ShowInterface(reason)
+	if interfaceHiddenReasons[reason] == nil then
+		return false
+	end
+	interfaceHiddenReasons[reason] = nil
+	rebuildInterfaceAllowed()
+	return true
+end
+
+function widgetHandler:IsInterfaceHidden()
+	return interfaceHidden
+end
+
+-- Bumped whenever the allowed set changes, so cached state elsewhere (the guishader's
+-- stencil) can tell it needs rebuilding.
+function widgetHandler:GetModalRevision()
+	return modalRevision
+end
+
+-- Whether a widget is drawing and taking input right now, whether it is a window
+-- or an outright hide that is covering it. A nil widget (e.g. an unowned guishader
+-- region) counts as not allowed, which is the wanted default.
+function widgetHandler:ModalAllows(widget)
+	if widget == nil then
+		return (not modalActive) and (not interfaceHidden)
+	end
+	return allowedWidget(widget)
+end
+
+function widgetHandler:SetWindowsHideInterface(enabled)
+	modalEnabled = enabled and true or false
+	modalConfigTimer = 0
+	self:UpdateModalState()
+end
+
+function widgetHandler:SetWindowsPauseGame(enabled)
+	windowPauseEnabled = enabled and true or false
+	modalConfigTimer = 0
+end
+
+local function anyWindowOpen()
+	for w, isOpen in pairs(modalWindows) do
+		local ok, open = pcall(isOpen)
+		if not ok then
+			Spring.Log(
+				"barwidgets.lua",
+				LOG.ERROR,
+				"modal window check failed for " .. tostring(w.whInfo and w.whInfo.name) .. ": " .. tostring(open)
+			)
+			modalWindows[w] = nil -- removing the current key mid-traversal is allowed
+			ModalAllowWidget(w, modalExempt[w] == true)
+		elseif open then
+			return true
+		end
+	end
+	return false
+end
+
+function widgetHandler:UpdateModalState(deltaTime)
+	if deltaTime then
+		modalConfigTimer = modalConfigTimer + deltaTime
+		if modalConfigTimer >= MODAL_CONFIG_INTERVAL then
+			modalConfigTimer = 0
+			modalEnabled = (Spring.GetConfigInt("WindowsHideInterface", 0) == 1)
+			windowPauseEnabled = (Spring.GetConfigInt("WindowsPauseGame", 1) == 1)
+		end
+	end
+
+	modalActive = modalEnabled and anyWindowOpen()
+end
+
+local function isClientPaused()
+	local _, _, paused = Spring.GetGameState()
+	return paused
+end
+
+-- Once per frame, after the widgets' Update: a window closing as another opens, or one
+-- reopening itself after a reload, never lets the game run in between.
+function widgetHandler:UpdateWindowPause()
+	if not windowPauseAllowed then
+		return
+	end
+	local wanted = windowPauseEnabled and (self.chobbyInterface or anyWindowOpen())
+	if wanted == windowPauseHeld then
+		if windowPauseOwned and not isClientPaused() then
+			windowPauseOwned = false -- unpaused by the player with a window open: theirs from here
+		end
+		return
+	end
+	if wanted then
+		if Spring.GetGameFrame() == 0 then
+			return -- the engine refuses to pause before the game has started
+		end
+		windowPauseHeld = true
+		windowPauseOwned = not isClientPaused()
+		if windowPauseOwned then
+			Spring.SendCommands("pause 1")
+		end
+	else
+		windowPauseHeld = false
+		if windowPauseOwned and isClientPaused() then
+			Spring.SendCommands("pause 0")
+		end
+		windowPauseOwned = false
+	end
+end
+
+-- A LuaUI reload hands the pause over in memory, tied to the frame it froze, so a window
+-- that reopens after the reload keeps it and closing that window still resumes the game.
+function widgetHandler:SaveWindowPause()
+	Spring.SetConfigInt("WindowsPausedAtFrame", windowPauseOwned and Spring.GetGameFrame() or 0, true)
+end
+
+function widgetHandler:InitWindowPause()
+	-- headless, nobody would ever close a window that opened by itself
+	windowPauseAllowed = not isHeadless and (Spring.IsReplay() or BAR.Utilities.Gametype.IsSinglePlayer())
+	windowPauseEnabled = (Spring.GetConfigInt("WindowsPauseGame", 1) == 1)
+	local frame = Spring.GetGameFrame()
+	if frame > 0 and Spring.GetConfigInt("WindowsPausedAtFrame", 0) == frame and isClientPaused() then
+		windowPauseHeld = true
+		windowPauseOwned = true
+	end
+	Spring.SetConfigInt("WindowsPausedAtFrame", 0, true)
+end
+
+-- Backstop for LuaUI memory: the engine's incremental collector normally keeps garbage bounded.
+-- Past the gradual limit a full cycle is stepped a bounded amount per update instead of one
+-- stalling collectgarbage("collect"); only past the emergency limit is it done at once.
+local gcCheckCounter = 0
+local gcGradualLimit = 1000000 -- kB
+local gcEmergencyLimit = 1300000 -- kB
+local gcStepKB = 1024 -- about 1 ms of collector stepping per update
+local gcStepping = false
+-- adaptive collector budget, see luarules/gadgets/api_garbage_collector.lua
+local gcCapMin, gcCapMax, gcCap = 1, 4, 1
+local gcTrendWindow = 1800 -- frames
+local gcGrowthStepKB = 20000
+local gcTrendFrame, gcTrendMem
+
+local function gcAdaptCap(count)
+	local n = Spring.GetGameFrame()
+	if not gcTrendFrame then
+		gcTrendFrame, gcTrendMem = n, count
+		return
+	end
+	if n - gcTrendFrame < gcTrendWindow then
+		return
+	end
+	local growth = count - gcTrendMem
+	gcTrendFrame, gcTrendMem = n, count
+	local newCap = gcCap
+	if growth > gcGrowthStepKB then
+		newCap = math.min(gcCapMax, gcCap + 1)
+	elseif growth < gcGrowthStepKB / 4 then
+		newCap = math.max(gcCapMin, gcCap - 1)
+	end
+	if newCap ~= gcCap then
+		gcCap = newCap
+		Spring.GarbageCollectCtrl(nil, nil, nil, nil, nil, nil, gcCap)
+		Spring.Echo(
+			string.format(
+				"LuaUI memory %s %d MB in the last minute, garbage collector budget set to %d ms",
+				growth >= 0 and "grew" or "shrank",
+				math.floor(math.abs(growth) / 1000),
+				gcCap
+			)
+		)
+	end
+end
+
+function widgetHandler:Update()
+	if gcStepping then
+		if collectgarbage("step", gcStepKB) then
+			gcStepping = false
+			gcTrendFrame, gcTrendMem = Spring.GetGameFrame(), collectgarbage("count")
+			Spring.Echo(
+				"Gradual garbage collection done, LuaUI now uses "
+					.. math.floor(collectgarbage("count") / 1000)
+					.. " MB"
+			)
+		end
+	else
+		gcCheckCounter = gcCheckCounter + 1
+		if gcCheckCounter >= 30 then
+			gcCheckCounter = 0
+			local count = collectgarbage("count")
+			gcAdaptCap(count)
+			if count > gcEmergencyLimit then
+				Spring.Echo("Warning: Emergency garbage collection due to exceeding 1.3GB LuaRAM")
+				collectgarbage("collect")
+			elseif count > gcGradualLimit then
+				Spring.Echo(
+					"Warning: LuaUI uses " .. math.floor(count / 1000) .. " MB, starting a gradual garbage collection"
+				)
+				gcStepping = true
+			end
+		end
+	end
+
+	local deltaTime = Spring.GetLastUpdateSeconds()
+	-- update the hour timer
+	hourTimer = (hourTimer + deltaTime) % 3600.0
+
+	-- before the widgets run, so a widget asking IsModalActive this frame sees the
+	-- window that was opened by the input events just handled
+	self:UpdateModalState(deltaTime)
+
+	tracy.ZoneBeginN("W:Update")
+	for _, w in ipairs(self.UpdateList) do
+		tracy.ZoneBeginN(w._tracyUpdateName)
+		w:Update(deltaTime)
+		tracy.ZoneEnd()
+	end
+	tracy.ZoneEnd()
+
+	self:UpdateWindowPause()
+	return
+end
+
+-- The widget selector is how widgets get switched back on from inside the game, so asking for it has to
+-- work when it is not running. An error in it removes the widget, and with it the /widgetselector action
+-- it registers - and so F11 - which left a LuaUI reload as the only way back. Switches it on again, and
+-- it opens itself once loaded, through the flag it reopens with after a reload it asked for. While it
+-- runs this does nothing, its own action answering instead; returns whether it did anything.
+function widgetHandler:RecoverWidgetSelector()
+	for name, ki in pairs(self.knownWidgets) do
+		if ki.basename == "widget_selector.lua" then
+			if ki.active then
+				return false
+			end
+			if type(self.configData[name]) ~= "table" then
+				self.configData[name] = {}
+			end
+			self.configData[name].reopen = true
+			self:EnableWidget(name)
+			return true
+		end
+	end
+	return false
+end
+
+function widgetHandler:ConfigureLayout(command)
+	if command == "reconf" then
+		self:SendConfigData()
+		return true
+	elseif command == "selector" then
+		-- F11's binding in every shipped preset. It once looked for LuaUI/selector.lua, which this game does
+		-- not ship: its selector is Widgets/widget_selector.lua, reached through what it puts in WG, or
+		-- switched back on here when an error took it down.
+		if not self:RecoverWidgetSelector() and self.WG.widgetselector then
+			self.WG.widgetselector.toggle()
+		end
+		return true
+	elseif string.find(command, "togglewidget") == 1 then
+		self:ToggleWidgetRaw(string.sub(command, 14))
+		return true
+	elseif string.find(command, "enablewidget") == 1 then
+		self:EnableWidgetRaw(string.sub(command, 14))
+		return true
+	elseif string.find(command, "disablewidget") == 1 then
+		self:DisableWidgetRaw(string.sub(command, 15))
+		return true
+	end
+
+	-- Answered by the widget selector's own action while it runs.
+	if command == "widgetselector" and self:RecoverWidgetSelector() then
+		return true
+	end
+
+	if self.actionHandler:TextAction(command) then
+		return true
+	end
+
+	for _, w in ipairs(self.TextCommandList) do
+		if w:TextCommand(command) then
+			return true
+		end
+	end
+	return false
+end
+
+function widgetHandler:ActiveCommandChanged(id, cmdType)
+	tracy.ZoneBeginN("W:ActiveCommandChanged")
+	for _, w in ipairs(self.ActiveCommandChangedList) do
+		w:ActiveCommandChanged(id, cmdType)
+	end
+	tracy.ZoneEnd()
+end
+
+function widgetHandler:CameraRotationChanged(rotx, roty, rotz)
+	tracy.ZoneBeginN("W:CameraRotationChanged")
+	for _, w in ipairs(self.CameraRotationChangedList) do
+		w:CameraRotationChanged(rotx, roty, rotz)
+	end
+	tracy.ZoneEnd()
+end
+
+function widgetHandler:CameraPositionChanged(posx, posy, posz)
+	tracy.ZoneBeginN("W:CameraPositionChanged")
+	for _, w in ipairs(self.CameraPositionChangedList) do
+		w:CameraPositionChanged(posx, posy, posz)
+	end
+	tracy.ZoneEnd()
+end
+
+function widgetHandler:CommandNotify(id, params, options)
+	tracy.ZoneBeginN("W:CommandNotify")
+	for _, w in ipairs(self.CommandNotifyList) do
+		tracy.ZoneBeginN(w._tracyCommandNotifyName)
+		local consumed = w:CommandNotify(id, params, options)
+		tracy.ZoneEnd()
+		if consumed then
+			tracy.ZoneEnd()
+			return true
+		end
+	end
+	tracy.ZoneEnd()
+	return false
+end
+
+-- Engine AllowQuit callin (Engine.FeatureSupport.allowQuitCallin): a window
+-- close request (the close button, Alt+F4) asks before the game quits. Every
+-- widget that answers must allow; a widget that returns false keeps the game
+-- open and is expected to quit it later itself (Spring.Quit never asks).
+-- Engines without the callin never call this.
+function widgetHandler:AllowQuit()
+	for _, w in ipairs(self.AllowQuitList) do
+		if w:AllowQuit() == false then
+			return false
+		end
+	end
+	return true
+end
+
+function widgetHandler:AddConsoleLine(msg, priority)
+	tracy.ZoneBeginN("W:AddConsoleLine")
+	for _, w in ipairs(self.AddConsoleLineList) do
+		w:AddConsoleLine(msg, priority)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:GroupChanged(groupID)
+	tracy.ZoneBeginN("W:GroupChanged")
+	for _, w in ipairs(self.GroupChangedList) do
+		w:GroupChanged(groupID)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:CommandsChanged()
+	tracy.ZoneBeginN("W:CommandsChanged")
+	if widgetHandler:UpdateSelection() then
+		-- for selectionchanged
+		tracy.ZoneEnd()
+		return -- selection updated, don't call commands changed.
+	end
+	self.inCommandsChanged = true
+	self.customCommands = {}
+	for _, w in ipairs(self.CommandsChangedList) do
+		w:CommandsChanged()
+	end
+	self.inCommandsChanged = false
+	tracy.ZoneEnd()
+	return
+end
+
+--------------------------------------------------------------------------------
+--
+--  Drawing call-ins
+--
+
+-- generates ViewResize() calls for the widgets
+function widgetHandler:SetViewSize(vsx, vsy)
+	tracy.ZoneBeginN("W:SetViewSize")
+	self.xViewSize = vsx
+	self.yViewSize = vsy
+	if self.xViewSizeOld ~= vsx or self.yViewSizeOld ~= vsy then
+		widgetHandler:ViewResize(vsx, vsy)
+		self.xViewSizeOld = vsx
+		self.yViewSizeOld = vsy
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:ViewResize(vsx, vsy)
+	if type(vsx) == "table" then
+		vsy = vsx.viewSizeY
+		vsx = vsx.viewSizeX
+		print("real ViewResize") -- FIXME
+	end
+
+	tracy.ZoneBeginN("W:ViewResize")
+	if widgetHandler.WG.FlowUI then
+		tracy.ZoneBeginN("W:ViewResize:FlowUI")
+		widgetHandler.WG.FlowUI.Callin.ViewResize1(vsx, vsy)
+		tracy.ZoneEnd()
+	end
+	for _, w in ipairs(self.ViewResizeList) do
+		tracy.ZoneBeginN(w._tracyViewResizeName)
+		w:ViewResize(vsx, vsy)
+		tracy.ZoneEnd()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawScreen()
+	tracy.ZoneBeginN("W:DrawScreen")
+	-- catches a window opened from another widget's Update, which ran after the
+	-- recompute at the top of widgetHandler:Update
+	self:UpdateModalState()
+	if not Spring.IsGUIHidden() then
+		if not self.chobbyInterface then
+			local list = self.DrawScreenList
+			for i = #list, 1, -1 do
+				local w = list[i]
+				if allowedWidget(w) then
+					tracy.ZoneBeginN(w._tracyDrawScreenName)
+					w:DrawScreen()
+					tracy.ZoneEnd()
+				end
+			end
+		elseif widgetHandler.WG.guishader and widgetHandler.WG.guishader.DrawScreen then
+			tracy.ZoneBeginN("W:DrawScreen:guishader")
+			widgetHandler.WG.guishader.DrawScreen()
+			tracy.ZoneEnd()
+		end
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawGenesis()
+	tracy.ZoneBeginN("W:DrawGenesis")
+	local list = self.DrawGenesisList
+	for i = #list, 1, -1 do
+		local w = list[i]
+		tracy.ZoneBeginN(w._tracyDrawGenesisName)
+		w:DrawGenesis()
+		tracy.ZoneEnd()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawGroundPreForward()
+	tracy.ZoneBeginN("W:DrawGroundPreForward")
+	local list = self.DrawGroundPreForwardList
+	for i = #list, 1, -1 do
+		list[i]:DrawGroundPreForward()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawGroundPostForward()
+	tracy.ZoneBeginN("W:DrawGroundPostForward")
+	local list = self.DrawGroundPostForwardList
+	for i = #list, 1, -1 do
+		list[i]:DrawGroundPostForward()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawGroundPreDeferred()
+	tracy.ZoneBeginN("W:DrawGroundPreDeferred")
+	local list = self.DrawGroundPreDeferredList
+	for i = #list, 1, -1 do
+		list[i]:DrawGroundPreDeferred()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawGroundPostDeferred()
+	tracy.ZoneBeginN("W:DrawGroundPostDeferred")
+	local list = self.DrawGroundPostDeferredList
+	for i = #list, 1, -1 do
+		list[i]:DrawGroundPostDeferred()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawGroundDeferred()
+	tracy.ZoneBeginN("W:DrawGroundDeferred")
+	local list = self.DrawGroundDeferredList
+	for i = #list, 1, -1 do
+		list[i]:DrawGroundDeferred()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawWorld()
+	tracy.ZoneBeginN("W:DrawWorld")
+	if not self.chobbyInterface then
+		local list = self.DrawWorldList
+		for i = #list, 1, -1 do
+			local w = list[i]
+			tracy.ZoneBeginN(w._tracyDrawWorldName)
+			w:DrawWorld()
+			tracy.ZoneEnd()
+		end
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawWorldPreUnit()
+	tracy.ZoneBeginN("W:DrawWorldPreUnit")
+	if not self.chobbyInterface then
+		local list = self.DrawWorldPreUnitList
+		for i = #list, 1, -1 do
+			local w = list[i]
+			tracy.ZoneBeginN(w._tracyDrawWorldPreUnitName)
+			w:DrawWorldPreUnit()
+			tracy.ZoneEnd()
+		end
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawOpaqueUnitsLua(deferredPass, drawReflection, drawRefraction)
+	tracy.ZoneBeginN("W:DrawOpaqueUnitsLua")
+	local list = self.DrawOpaqueUnitsLuaList
+	for i = #list, 1, -1 do
+		list[i]:DrawOpaqueUnitsLua(deferredPass, drawReflection, drawRefraction)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawOpaqueFeaturesLua(deferredPass, drawReflection, drawRefraction)
+	tracy.ZoneBeginN("W:DrawOpaqueFeaturesLua")
+	local list = self.DrawOpaqueFeaturesLuaList
+	for i = #list, 1, -1 do
+		list[i]:DrawOpaqueFeaturesLua(deferredPass, drawReflection, drawRefraction)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawAlphaUnitsLua(drawReflection, drawRefraction)
+	tracy.ZoneBeginN("W:DrawAlphaUnitsLua")
+	local list = self.DrawAlphaUnitsLuaList
+	for i = #list, 1, -1 do
+		list[i]:DrawAlphaUnitsLua(drawReflection, drawRefraction)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawAlphaFeaturesLua(drawReflection, drawRefraction)
+	tracy.ZoneBeginN("W:DrawAlphaFeaturesLua")
+	local list = self.DrawAlphaFeaturesLuaList
+	for i = #list, 1, -1 do
+		list[i]:DrawAlphaFeaturesLua(drawReflection, drawRefraction)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawShadowUnitsLua()
+	tracy.ZoneBeginN("W:DrawShadowUnitsLua")
+	local list = self.DrawShadowUnitsLuaList
+	for i = #list, 1, -1 do
+		list[i]:DrawShadowUnitsLua()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawShadowFeaturesLua()
+	tracy.ZoneBeginN("W:DrawShadowFeaturesLua")
+	local list = self.DrawShadowFeaturesLuaList
+	for i = #list, 1, -1 do
+		list[i]:DrawShadowFeaturesLua()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawPreDecals()
+	tracy.ZoneBeginN("W:DrawPreDecals")
+	local list = self.DrawPreDecalsList
+	for i = #list, 1, -1 do
+		list[i]:DrawPreDecals()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawWorldPreParticles(drawAboveWater, drawBelowWater, drawReflection, drawRefraction)
+	-- NOTE: This is called TWICE per draw frame, once before water and once after, even if no water is present. The second is the refraction pass.
+	-- drawAboveWater, drawBelowWater, drawReflection, drawRefraction
+	-- 1. false, 			true, 			false, 			false
+	-- 2. true, 			false, 			true, 			false
+	-- 3. true, 			false, 			false, 			false
+
+	-- When refractions are on:
+	-- false, true, false, false
+	-- false, true, false, true
+	-- true, false, true, false
+	-- true, false, false, false
+	tracy.ZoneBeginN("W:DrawWorldPreParticles")
+	local list = self.DrawWorldPreParticlesList
+	for i = #list, 1, -1 do
+		list[i]:DrawWorldPreParticles(drawAboveWater, drawBelowWater, drawReflection, drawRefraction)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawWorldShadow()
+	tracy.ZoneBeginN("W:DrawWorldShadow")
+	local list = self.DrawWorldShadowList
+	for i = #list, 1, -1 do
+		list[i]:DrawWorldShadow()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawWorldReflection()
+	tracy.ZoneBeginN("W:DrawWorldReflection")
+	local list = self.DrawWorldReflectionList
+	for i = #list, 1, -1 do
+		list[i]:DrawWorldReflection()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawWorldRefraction()
+	tracy.ZoneBeginN("W:DrawWorldRefraction")
+	local list = self.DrawWorldRefractionList
+	for i = #list, 1, -1 do
+		list[i]:DrawWorldRefraction()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawUnitsPostDeferred()
+	tracy.ZoneBeginN("W:DrawUnitsPostDeferred")
+	local list = self.DrawUnitsPostDeferredList
+	for i = #list, 1, -1 do
+		list[i]:DrawUnitsPostDeferred()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawFeaturesPostDeferred()
+	tracy.ZoneBeginN("W:DrawFeaturesPostDeferred")
+	local list = self.DrawFeaturesPostDeferredList
+	for i = #list, 1, -1 do
+		list[i]:DrawFeaturesPostDeferred()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawScreenEffects(vsx, vsy)
+	tracy.ZoneBeginN("W:DrawScreenEffects")
+	local list = self.DrawScreenEffectsList
+	for i = #list, 1, -1 do
+		local w = list[i]
+		tracy.ZoneBeginN(w._tracyDrawScreenEffectsName)
+		w:DrawScreenEffects(vsx, vsy)
+		tracy.ZoneEnd()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawScreenPost()
+	tracy.ZoneBeginN("W:DrawScreenPost")
+	local list = self.DrawScreenPostList
+	for i = #list, 1, -1 do
+		local w = list[i]
+		tracy.ZoneBeginN(w._tracyDrawScreenPostName)
+		w:DrawScreenPost()
+		tracy.ZoneEnd()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawInMiniMap(xSize, ySize)
+	tracy.ZoneBeginN("W:DrawInMiniMap")
+	-- When PIP minimap replacement is active, skip normal DrawInMiniMap calls
+	-- The PIP widget will call these functions itself with proper coordinate transformations
+	-- during its render-to-texture pass in RenderPipContents()
+	if
+		widgetHandler.minimap
+		and widgetHandler.minimap.isPipMinimapActive
+		and widgetHandler.minimap.isPipMinimapActive()
+	then
+		tracy.ZoneEnd()
+		return
+	end
+	local list = self.DrawInMiniMapList
+	for i = #list, 1, -1 do
+		list[i]:DrawInMiniMap(xSize, ySize)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:DrawBuildSquare(unitDefID, x, z, facing, statuses)
+	tracy.ZoneBeginN("W:DrawBuildSquare")
+	local list = self.DrawBuildSquareList
+	for i = #list, 1, -1 do
+		list[i]:DrawBuildSquare(unitDefID, x, z, facing, statuses)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:SunChanged()
+	tracy.ZoneBeginN("W:SunChanged")
+	local nmp = _G.NightModeParams
+	local list = self.SunChangedList
+	for i = #list, 1, -1 do
+		list[i]:SunChanged(nmp)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:FontsChanged()
+	tracy.ZoneBeginN("FontsChanged")
+	local list = self.FontsChangedList
+	for i = #list, 1, -1 do
+		list[i]:FontsChanged()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+--------------------------------------------------------------------------------
+--
+--  Keyboard call-ins
+--
+
+function widgetHandler:KeyPress(key, mods, isRepeat, label, unicode, scanCode, actions)
+	tracy.ZoneBeginN("W:KeyPress")
+	local textOwner = self.textOwner
+
+	if textOwner then
+		if (not textOwner.KeyPress) or textOwner:KeyPress(key, mods, isRepeat, label, unicode, scanCode, actions) then
+			tracy.ZoneEnd()
+			return true
+		end
+	end
+
+	if self.actionHandler:KeyAction(true, key, mods, isRepeat, scanCode, actions) then
+		tracy.ZoneEnd()
+		return true
+	end
+
+	-- A key bound to /widgetselector - F11 - with no selector running to answer it.
+	if actions and not isRepeat then
+		for _, bound in ipairs(actions) do
+			if bound.command == "widgetselector" and self:RecoverWidgetSelector() then
+				tracy.ZoneEnd()
+				return true
+			end
+		end
+	end
+
+	for _, w in ipairs(self.KeyPressList) do
+		if allowedWidget(w) then
+			if w:KeyPress(key, mods, isRepeat, label, unicode, scanCode, actions) then
+				tracy.ZoneEnd()
+				return true
+			end
+		end
+	end
+	tracy.ZoneEnd()
+	return false
+end
+
+function widgetHandler:KeyRelease(key, mods, label, unicode, scanCode, actions)
+	tracy.ZoneBeginN("W:KeyRelease")
+	local textOwner = self.textOwner
+
+	if textOwner then
+		if (not textOwner.KeyRelease) or textOwner:KeyRelease(key, mods, label, unicode, scanCode, actions) then
+			-- the action handler (actions.lua) never sees this release, so let's forget the key itself
+			self.actionHandler:ClearPressedKey(scanCode)
+			tracy.ZoneEnd()
+			return true
+		end
+	end
+
+	if self.actionHandler:KeyAction(false, key, mods, false, scanCode, actions) then
+		tracy.ZoneEnd()
+		return true
+	end
+
+	for _, w in ipairs(self.KeyReleaseList) do
+		if w:KeyRelease(key, mods, label, unicode, scanCode, actions) then
+			tracy.ZoneEnd()
+			return true
+		end
+	end
+	tracy.ZoneEnd()
+	return false
+end
+
+function widgetHandler:TextInput(utf8, ...)
+	tracy.ZoneBeginN("W:TextInput")
+	local textOwner = self.textOwner
+
+	if textOwner then
+		if textOwner.TextInput then
+			textOwner:TextInput(utf8, ...)
+		end
+
+		tracy.ZoneEnd()
+		return true
+	end
+
+	local list = self.TextInputList
+	for i = #list, 1, -1 do
+		if allowedWidget(list[i]) then
+			if list[i]:TextInput(utf8, ...) then
+				tracy.ZoneEnd()
+				return true
+			end
+		end
+	end
+	tracy.ZoneEnd()
+	return false
+end
+
+--------------------------------------------------------------------------------
+--
+--  Mouse call-ins
+--
+
+-- local helper (not a real call-in)
+function widgetHandler:WidgetAt(x, y)
+	tracy.ZoneBeginN("W:WidgetAt")
+	for _, w in ipairs(self.IsAboveList) do
+		if allowedWidget(w) and w:IsAbove(x, y) then
+			tracy.ZoneEnd()
+			return w
+		end
+	end
+	tracy.ZoneEnd()
+	return nil
+end
+
+function widgetHandler:MousePress(x, y, button)
+	tracy.ZoneBeginN("W:MousePress")
+	if self.mouseOwner then
+		-- unfiltered: a drag that started before the window opened has to finish
+		self.mouseOwner:MousePress(x, y, button)
+	else
+		for _, w in ipairs(self.MousePressList) do
+			if allowedWidget(w) then
+				if w:MousePress(x, y, button) then
+					self.mouseOwner = w
+					break
+				end
+			end
+		end
+	end
+
+	-- While a window is open the click is consumed even when nothing claimed it, so it
+	-- never reaches the engine and orders no units. No mouseOwner is taken for that:
+	-- there is nothing to route the follow-up move/release to.
+	local consumed = (self.mouseOwner ~= nil) or modalActive or interfaceHidden
+	if widgetHandler.WG.SmartSelect_MousePress2 then
+		widgetHandler.WG.SmartSelect_MousePress2(x, y, button, consumed)
+	end
+
+	tracy.ZoneEnd()
+	return consumed
+end
+
+function widgetHandler:MouseMove(x, y, dx, dy, button)
+	tracy.ZoneBeginN("W:MouseMove")
+	local mo = self.mouseOwner
+	if mo and mo.MouseMove then
+		tracy.ZoneEnd()
+		return mo:MouseMove(x, y, dx, dy, button)
+	end
+	tracy.ZoneEnd()
+end
+
+function widgetHandler:MouseRelease(x, y, button)
+	tracy.ZoneBeginN("W:MouseRelease")
+	local mo = self.mouseOwner
+	local _, _, lmb, mmb, rmb = Spring.GetMouseState()
+	if not (lmb or mmb or rmb) then
+		self.mouseOwner = nil
+	end
+
+	if mo and mo.MouseRelease then
+		tracy.ZoneEnd()
+		return mo:MouseRelease(x, y, button)
+	end
+	tracy.ZoneEnd()
+	return false
+end
+
+function widgetHandler:MouseWheel(up, value)
+	if value == 0 then
+		return false -- fix for touchpads: after any scroll it somehow adds an up=false, value=0
+	end
+	tracy.ZoneBeginN("W:MouseWheel")
+	for _, w in ipairs(self.MouseWheelList) do
+		if allowedWidget(w) and w:MouseWheel(up, value) then
+			tracy.ZoneEnd()
+			return true
+		end
+	end
+	tracy.ZoneEnd()
+	return false
+end
+
+function widgetHandler:ControllerAdded(deviceIndex)
+	tracy.ZoneBeginN("W:ControllerAdded")
+	for _, w in ipairs(self.ControllerAddedList) do
+		if w:ControllerAdded(deviceIndex) then
+			tracy.ZoneEnd()
+			return true
+		end
+	end
+
+	tracy.ZoneEnd()
+	return false
+end
+
+function widgetHandler:ControllerRemoved(instanceId)
+	tracy.ZoneBeginN("W:ControllerRemoved")
+	for _, w in ipairs(self.ControllerRemovedList) do
+		if w:ControllerRemoved(instanceId) then
+			tracy.ZoneEnd()
+			return true
+		end
+	end
+	tracy.ZoneEnd()
+	return false
+end
+
+function widgetHandler:ControllerConnected(instanceId)
+	tracy.ZoneBeginN("W:ControllerConnected")
+	for _, w in ipairs(self.ControllerConnectedList) do
+		if w:ControllerConnected(instanceId) then
+			tracy.ZoneEnd()
+			return true
+		end
+	end
+	tracy.ZoneEnd()
+	return false
+end
+
+function widgetHandler:ControllerDisconnected(instanceId)
+	tracy.ZoneBeginN("W:ControllerDisconnected")
+	for _, w in ipairs(self.ControllerDisconnectedList) do
+		if w:ControllerDisconnected(instanceId) then
+			tracy.ZoneEnd()
+			return true
+		end
+	end
+	tracy.ZoneEnd()
+	return false
+end
+
+function widgetHandler:ControllerRemapped(instanceId)
+	tracy.ZoneBeginN("W:ControllerRemapped")
+	for _, w in ipairs(self.ControllerRemappedList) do
+		if w:ControllerRemapped(instanceId) then
+			tracy.ZoneEnd()
+			return true
+		end
+	end
+	tracy.ZoneEnd()
+	return false
+end
+
+function widgetHandler:ControllerButtonUp(instanceId, button, state, name)
+	tracy.ZoneBeginN("W:ControllerButtonUp")
+	for _, w in ipairs(self.ControllerButtonUpList) do
+		if w:ControllerButtonUp(instanceId, button, state, name) then
+			tracy.ZoneEnd()
+			return true
+		end
+	end
+	tracy.ZoneEnd()
+	return false
+end
+
+function widgetHandler:ControllerButtonDown(instanceId, button, state, name)
+	tracy.ZoneBeginN("W:ControllerButtonDown")
+	for _, w in ipairs(self.ControllerButtonDownList) do
+		if w:ControllerButtonDown(instanceId, button, state, name) then
+			tracy.ZoneEnd()
+			return true
+		end
+	end
+	tracy.ZoneEnd()
+	return false
+end
+
+function widgetHandler:ControllerAxisMotion(instanceId, axis, value, name)
+	tracy.ZoneBeginN("W:ControllerAxisMotion")
+	for _, w in ipairs(self.ControllerAxisMotionList) do
+		if w:ControllerAxisMotion(instanceId, axis, value, name) then
+			tracy.ZoneEnd()
+			return true
+		end
+	end
+	tracy.ZoneEnd()
+	return false
+end
+
+function widgetHandler:IsAbove(x, y)
+	return (widgetHandler:WidgetAt(x, y) ~= nil)
+end
+
+function widgetHandler:GetTooltip(x, y)
+	tracy.ZoneBeginN("W:GetTooltip")
+	for _, w in ipairs(self.GetTooltipList) do
+		if allowedWidget(w) and w:IsAbove(x, y) then
+			local tip = w:GetTooltip(x, y)
+			if type(tip) == "string" and #tip > 0 then
+				tracy.ZoneEnd()
+				return tip
+			end
+		end
+	end
+	tracy.ZoneEnd()
+	return ""
+end
+
+--------------------------------------------------------------------------------
+--
+--  Game call-ins
+--
+
+function widgetHandler:GamePreload()
+	tracy.ZoneBeginN("W:GamePreload")
+	for _, w in ipairs(self.GamePreloadList) do
+		w:GamePreload()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:GameStart()
+	tracy.ZoneBeginN("W:GameStart")
+	for _, w in ipairs(self.GameStartList) do
+		tracy.ZoneBeginN(w._tracyGameStartName)
+		w:GameStart()
+		tracy.ZoneEnd()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:GameOver(winningAllyTeams)
+	tracy.ZoneBeginN("W:GameOver")
+	for _, w in ipairs(self.GameOverList) do
+		w:GameOver(winningAllyTeams)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:GamePaused(playerID, paused)
+	tracy.ZoneBeginN("W:GamePaused")
+	for _, w in ipairs(self.GamePausedList) do
+		w:GamePaused(playerID, paused)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:TeamDied(teamID)
+	tracy.ZoneBeginN("W:TeamDied")
+	for _, w in ipairs(self.TeamDiedList) do
+		w:TeamDied(teamID)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:TeamChanged(teamID)
+	tracy.ZoneBeginN("W:TeamChanged")
+	for _, w in ipairs(self.TeamChangedList) do
+		w:TeamChanged(teamID)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:PlayerAdded(playerID)
+	tracy.ZoneBeginN("W:PlayerAdded")
+	for _, w in ipairs(self.PlayerAddedList) do
+		w:PlayerAdded(playerID)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:PlayerRemoved(playerID, reason)
+	tracy.ZoneBeginN("W:PlayerRemoved")
+	for _, w in ipairs(self.PlayerRemovedList) do
+		w:PlayerRemoved(playerID)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:PlayerChanged(playerID)
+	if anonymousMode ~= "disabled" and not Spring.GetSpectatingState() then
+		Spring.SendCommands("info 0")
+	end
+	tracy.ZoneBeginN("W:PlayerChanged")
+	for _, w in ipairs(self.PlayerChangedList) do
+		tracy.ZoneBeginN(w._tracyPlayerChangedName)
+		w:PlayerChanged(playerID)
+		tracy.ZoneEnd()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:GameFrame(frameNum)
+	tracy.ZoneBeginN("W:GameFrame")
+	for _, w in ipairs(self.GameFrameList) do
+		tracy.ZoneBeginN(w._tracyGameFrameName)
+		w:GameFrame(frameNum)
+		tracy.ZoneEnd()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:GameFramePost(frameNum)
+	tracy.ZoneBeginN("W:GameFramePost")
+	for _, w in ipairs(self.GameFramePostList) do
+		tracy.ZoneBeginN(w._tracyGameFramePostName)
+		w:GameFramePost(frameNum)
+		tracy.ZoneEnd()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+-- local helper (not a real call-in)
+local oldSelection = {}
+function widgetHandler:UpdateSelection()
+	tracy.ZoneBeginN("W:UpdateSelection")
+	local changed
+	local newSelection = Spring.GetSelectedUnits()
+	if #newSelection == #oldSelection then
+		for i = 1, #oldSelection do
+			if newSelection[i] ~= oldSelection[i] then
+				-- it seems the order stays
+				changed = true
+				break
+			end
+		end
+	else
+		changed = true
+	end
+	if changed then
+		local subselection = true
+		if #newSelection > #oldSelection then
+			subselection = false
+		else
+			local oldSelectionMap = {}
+			for i = 1, #oldSelection do
+				oldSelectionMap[oldSelection[i]] = true
+			end
+			for i = 1, #newSelection do
+				if not oldSelectionMap[newSelection[i]] then
+					subselection = false
+					break
+				end
+			end
+		end
+		if widgetHandler:SelectionChanged(newSelection, subselection) then
+			-- selection changed, don't set old selection to new selection as it is soon to change.
+			tracy.ZoneEnd()
+			return true
+		end
+	end
+	oldSelection = newSelection
+
+	tracy.ZoneEnd()
+	return false
+end
+
+function widgetHandler:SelectionChanged(selectedUnits, subselection)
+	tracy.ZoneBeginN("W:SelectionChanged")
+	for _, w in ipairs(self.SelectionChangedList) do
+		local unitArray = w:SelectionChanged(selectedUnits, subselection)
+		if unitArray then
+			Spring.SelectUnitArray(unitArray)
+			tracy.ZoneEnd()
+			return true
+		end
+	end
+	tracy.ZoneEnd()
+	return false
+end
+
+function widgetHandler:GameProgress(serverFrameNum)
+	tracy.ZoneBeginN("W:GameProgress")
+	for _, w in ipairs(self.GameProgressList) do
+		w:GameProgress(serverFrameNum)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnsyncedHeightMapUpdate(x1, z1, x2, z2)
+	tracy.ZoneBeginN("W:UnsyncedHeightMapUpdate")
+	local list = self.UnsyncedHeightMapUpdateList
+	for i = #list, 1, -1 do
+		list[i]:UnsyncedHeightMapUpdate(x1, z1, x2, z2)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:ShockFront(power, dx, dy, dz)
+	tracy.ZoneBeginN("W:ShockFront")
+	for _, w in ipairs(self.ShockFrontList) do
+		w:ShockFront(power, dx, dy, dz)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:WorldTooltip(ttType, ...)
+	tracy.ZoneBeginN("W:WorldTooltip")
+	for _, w in ipairs(self.WorldTooltipList) do
+		local tt = w:WorldTooltip(ttType, ...)
+		if type(tt) == "string" and #tt > 0 then
+			tracy.ZoneEnd()
+			return tt
+		end
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:MapDrawCmd(playerID, cmdType, px, py, pz, ...)
+	tracy.ZoneBeginN("W:MapDrawCmd")
+	local retval = false
+	for _, w in ipairs(self.MapDrawCmdList) do
+		local takeEvent = w:MapDrawCmd(playerID, cmdType, px, py, pz, ...)
+		if takeEvent then
+			retval = true
+		end
+	end
+	tracy.ZoneEnd()
+	return retval
+end
+
+function widgetHandler:ClearMapMarks()
+	tracy.ZoneBeginN("W:ClearMapMarks")
+	for _, w in ipairs(self.ClearMapMarksList) do
+		w:ClearMapMarks()
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:GameSetup(state, ready, playerStates)
+	tracy.ZoneBeginN("W:GameSetup")
+	for _, w in ipairs(self.GameSetupList) do
+		local success, newReady = w:GameSetup(state, ready, playerStates)
+		if success then
+			tracy.ZoneEnd()
+			return true, newReady
+		end
+	end
+	tracy.ZoneEnd()
+	return false
+end
+
+function widgetHandler:DefaultCommand(...)
+	tracy.ZoneBeginN("W:DefaultCommand")
+	local list = self.DefaultCommandList
+	for i = #list, 1, -1 do
+		local result = list[i]:DefaultCommand(...)
+		if type(result) == "number" then
+			tracy.ZoneEnd()
+			return result
+		end
+	end
+	tracy.ZoneEnd()
+	return nil --  not a number, use the default engine command
+end
+
+function widgetHandler:LanguageChanged()
+	tracy.ZoneBeginN("W:LanguageChanged")
+	for _, w in ipairs(self.LanguageChangedList) do
+		w:LanguageChanged()
+	end
+	tracy.ZoneEnd()
+end
+
+function widgetHandler:UnitBlocked(unitDefID, reasons, builderUnitDefID)
+	tracy.ZoneBeginN("W:UnitBlocked")
+	for _, w in ipairs(self.UnitBlockedList) do
+		w:UnitBlocked(unitDefID, reasons, builderUnitDefID)
+	end
+	tracy.ZoneEnd()
+end
+
+---A builder unit type gained or lost a build option (api_dynamic_build_options.lua).
+function widgetHandler:BuildOptionsChanged(builderUnitDefID, builtUnitDefID, added)
+	tracy.ZoneBeginN("W:BuildOptionsChanged")
+	for _, w in ipairs(self.BuildOptionsChangedList) do
+		w:BuildOptionsChanged(builderUnitDefID, builtUnitDefID, added)
+	end
+	tracy.ZoneEnd()
+end
+
+--------------------------------------------------------------------------------
+--
+--  Unit call-ins
+--
+
+function widgetHandler:MetaUnitAdded(unitID, unitDefID, unitTeam)
+	tracy.ZoneBeginN("W:MetaUnitAdded")
+	for _, w in ipairs(self.MetaUnitAddedList) do
+		w:MetaUnitAdded(unitID, unitDefID, unitTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:MetaUnitRemoved(unitID, unitDefID, unitTeam)
+	tracy.ZoneBeginN("W:MetaUnitRemoved")
+	for _, w in ipairs(self.MetaUnitRemovedList) do
+		w:MetaUnitRemoved(unitID, unitDefID, unitTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitCreated(unitID, unitDefID, unitTeam, builderID)
+	widgetHandler:MetaUnitAdded(unitID, unitDefID, unitTeam)
+	tracy.ZoneBeginN("W:UnitCreated")
+	for _, w in ipairs(self.UnitCreatedList) do
+		w:UnitCreated(unitID, unitDefID, unitTeam, builderID)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitFinished(unitID, unitDefID, unitTeam)
+	tracy.ZoneBeginN("W:UnitFinished")
+	for _, w in ipairs(self.UnitFinishedList) do
+		w:UnitFinished(unitID, unitDefID, unitTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitFromFactory(unitID, unitDefID, unitTeam, factID, factDefID, userOrders)
+	tracy.ZoneBeginN("W:UnitFromFactory")
+	for _, w in ipairs(self.UnitFromFactoryList) do
+		w:UnitFromFactory(unitID, unitDefID, unitTeam, factID, factDefID, userOrders)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitDestroyed(unitID, unitDefID, unitTeam, attackerID, attackerDefID, attackerTeam, weaponDefID)
+	widgetHandler:MetaUnitRemoved(unitID, unitDefID, unitTeam)
+	tracy.ZoneBeginN("W:UnitDestroyed")
+	for _, w in ipairs(self.UnitDestroyedList) do
+		w:UnitDestroyed(unitID, unitDefID, unitTeam, attackerID, attackerDefID, attackerTeam, weaponDefID)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitDestroyedByTeam(unitID, unitDefID, unitTeam, attackerTeamID)
+	tracy.ZoneBeginN("W:UnitDestroyedByTeam")
+	for _, w in ipairs(self.UnitDestroyedByTeamList) do
+		w:UnitDestroyedByTeam(unitID, unitDefID, unitTeam, attackerTeamID)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:RenderUnitDestroyed(unitID, unitDefID, unitTeam)
+	tracy.ZoneBeginN("W:RenderUnitDestroyed")
+	-- at the time of committing, this does not get called by the widgethandler
+	for _, w in ipairs(self.RenderUnitDestroyedList) do
+		w:RenderUnitDestroyed(unitID, unitDefID, unitTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitExperience(unitID, unitDefID, unitTeam, experience, oldExperience)
+	tracy.ZoneBeginN("W:UnitExperience")
+	for _, w in ipairs(self.UnitExperienceList) do
+		w:UnitExperience(unitID, unitDefID, unitTeam, experience, oldExperience)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitTaken(unitID, unitDefID, unitTeam, newTeam)
+	widgetHandler:MetaUnitRemoved(unitID, unitDefID, unitTeam)
+
+	tracy.ZoneBeginN("W:UnitTaken")
+	for _, w in ipairs(self.UnitTakenList) do
+		w:UnitTaken(unitID, unitDefID, unitTeam, newTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitGiven(unitID, unitDefID, unitTeam, oldTeam)
+	widgetHandler:MetaUnitAdded(unitID, unitDefID, unitTeam)
+
+	tracy.ZoneBeginN("W:UnitGiven")
+	for _, w in ipairs(self.UnitGivenList) do
+		w:UnitGiven(unitID, unitDefID, unitTeam, oldTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitIdle(unitID, unitDefID, unitTeam)
+	tracy.ZoneBeginN("W:UnitIdle")
+	for _, w in ipairs(self.UnitIdleList) do
+		w:UnitIdle(unitID, unitDefID, unitTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+local CMD_BUILD = CMD.BUILD
+
+-- Limits widget:UnitCommand to the registered commands (CMD.BUILD: all build commands).
+-- Widgets that never register get every command.
+function widgetHandler:RegisterUnitCommand(widget, cmdID)
+	widget._unitCommandIDs = widget._unitCommandIDs or {}
+	widget._unitCommandIDs[cmdID] = true
+end
+
+function widgetHandler:UnitCommand(
+	unitID,
+	unitDefID,
+	unitTeam,
+	cmdId,
+	cmdParams,
+	cmdOpts,
+	cmdTag,
+	playerID,
+	fromSynced,
+	fromLua
+)
+	tracy.ZoneBeginN("W:UnitCommand")
+	local list = self.UnitCommandList
+	for i = 1, #list do
+		local w = list[i]
+		local cmdIDs = w._unitCommandIDs
+		if not cmdIDs or cmdIDs[cmdId] or (cmdId < 0 and cmdIDs[CMD_BUILD]) then
+			w:UnitCommand(unitID, unitDefID, unitTeam, cmdId, cmdParams, cmdOpts, cmdTag, playerID, fromSynced, fromLua)
+		end
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitCmdDone(unitID, unitDefID, unitTeam, cmdID, cmdParams, cmdOpts, cmdTag)
+	tracy.ZoneBeginN("W:UnitCmdDone")
+	for _, w in ipairs(self.UnitCmdDoneList) do
+		w:UnitCmdDone(unitID, unitDefID, unitTeam, cmdID, cmdParams, cmdOpts, cmdTag)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitDamaged(unitID, unitDefID, unitTeam, damage, paralyzer)
+	tracy.ZoneBeginN("W:UnitDamaged")
+	for _, w in ipairs(self.UnitDamagedList) do
+		w:UnitDamaged(unitID, unitDefID, unitTeam, damage, paralyzer)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitStunned(unitID, unitDefID, unitTeam, stunned)
+	tracy.ZoneBeginN("W:UnitStunned")
+	for _, w in ipairs(self.UnitStunnedList) do
+		w:UnitStunned(unitID, unitDefID, unitTeam, stunned)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitEnteredRadar(unitID, unitTeam)
+	tracy.ZoneBeginN("W:UnitEnteredRadar")
+	for _, w in ipairs(self.UnitEnteredRadarList) do
+		w:UnitEnteredRadar(unitID, unitTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitEnteredLos(unitID, unitTeam)
+	tracy.ZoneBeginN("W:UnitEnteredLos")
+	for _, w in ipairs(self.UnitEnteredLosList) do
+		w:UnitEnteredLos(unitID, unitTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitLeftRadar(unitID, unitTeam)
+	tracy.ZoneBeginN("W:UnitLeftRadar")
+	for _, w in ipairs(self.UnitLeftRadarList) do
+		w:UnitLeftRadar(unitID, unitTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitLeftLos(unitID, unitTeam)
+	tracy.ZoneBeginN("W:UnitLeftLos")
+	for _, w in ipairs(self.UnitLeftLosList) do
+		w:UnitLeftLos(unitID, unitTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitEnteredWater(unitID, unitDefID, unitTeam)
+	tracy.ZoneBeginN("W:UnitEnteredWater")
+	for _, w in ipairs(self.UnitEnteredWaterList) do
+		w:UnitEnteredWater(unitID, unitDefID, unitTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitEnteredAir(unitID, unitDefID, unitTeam)
+	tracy.ZoneBeginN("W:UnitEnteredAir")
+	for _, w in ipairs(self.UnitEnteredAirList) do
+		w:UnitEnteredAir(unitID, unitDefID, unitTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitLeftWater(unitID, unitDefID, unitTeam)
+	tracy.ZoneBeginN("W:UnitLeftWater")
+	for _, w in ipairs(self.UnitLeftWaterList) do
+		w:UnitLeftWater(unitID, unitDefID, unitTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitLeftAir(unitID, unitDefID, unitTeam)
+	tracy.ZoneBeginN("W:UnitLeftAir")
+	for _, w in ipairs(self.UnitLeftAirList) do
+		w:UnitLeftAir(unitID, unitDefID, unitTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitSeismicPing(x, y, z, strength, allyTeam, unitID, unitDefID)
+	tracy.ZoneBeginN("W:UnitSeismicPing")
+	for _, w in ipairs(self.UnitSeismicPingList) do
+		w:UnitSeismicPing(x, y, z, strength, allyTeam, unitID, unitDefID)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitLoaded(unitID, unitDefID, unitTeam, transportID, transportTeam)
+	tracy.ZoneBeginN("W:UnitLoaded")
+	for _, w in ipairs(self.UnitLoadedList) do
+		w:UnitLoaded(unitID, unitDefID, unitTeam, transportID, transportTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitUnloaded(unitID, unitDefID, unitTeam, transportID, transportTeam)
+	tracy.ZoneBeginN("W:UnitUnloaded")
+	for _, w in ipairs(self.UnitUnloadedList) do
+		w:UnitUnloaded(unitID, unitDefID, unitTeam, transportID, transportTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitCloaked(unitID, unitDefID, unitTeam)
+	tracy.ZoneBeginN("W:UnitCloaked")
+	for _, w in ipairs(self.UnitCloakedList) do
+		w:UnitCloaked(unitID, unitDefID, unitTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitDecloaked(unitID, unitDefID, unitTeam)
+	tracy.ZoneBeginN("W:UnitDecloaked")
+	for _, w in ipairs(self.UnitDecloakedList) do
+		w:UnitDecloaked(unitID, unitDefID, unitTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitMoveFailed(unitID, unitDefID, unitTeam)
+	tracy.ZoneBeginN("W:UnitMoveFailed")
+	for _, w in ipairs(self.UnitMoveFailedList) do
+		w:UnitMoveFailed(unitID, unitDefID, unitTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:RecvLuaMsg(msg, playerID)
+	tracy.ZoneBeginN("W:RecvLuaMsg:" .. msg:sub(1, 100))
+	local retval = false
+	if msg:find("LobbyOverlayActive", 1, true) == 1 then
+		-- LuaMenu delivers these as player 0. From any other player they are spoofed.
+		-- ! FIXME: We cannot distinguish LuaMenu from an actual player 0.
+		if playerID ~= 0 then
+			tracy.ZoneEnd()
+			return true
+		end
+		self.chobbyInterface = (msg:byte(19) == 49) -- 49 == string.byte('1')
+		retval = true
+	end
+	for _, w in ipairs(self.RecvLuaMsgList) do
+		tracy.ZoneBeginN(w._tracyRecvLuaMsgName)
+		if w:RecvLuaMsg(msg, playerID) then
+			retval = true
+		end
+		tracy.ZoneEnd()
+	end
+	tracy.ZoneEnd()
+	return retval --  FIXME  --  another actionHandler type?
+end
+
+function widgetHandler:StockpileChanged(unitID, unitDefID, unitTeam, weaponNum, oldCount, newCount)
+	tracy.ZoneBeginN("W:StockpileChanged")
+	for _, w in ipairs(self.StockpileChangedList) do
+		w:StockpileChanged(unitID, unitDefID, unitTeam, weaponNum, oldCount, newCount)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:VisibleUnitAdded(unitID, unitDefID, unitTeam, reason)
+	tracy.ZoneBeginN("W:VisibleUnitAdded")
+	for _, w in ipairs(self.VisibleUnitAddedList) do
+		w:VisibleUnitAdded(unitID, unitDefID, unitTeam, reason)
+	end
+	tracy.ZoneEnd()
+end
+
+function widgetHandler:VisibleUnitRemoved(unitID, unitDefID, unitTeam, reason)
+	tracy.ZoneBeginN("W:VisibleUnitRemoved")
+	for _, w in ipairs(self.VisibleUnitRemovedList) do
+		w:VisibleUnitRemoved(unitID, unitDefID, unitTeam, reason)
+	end
+	tracy.ZoneEnd()
+end
+
+function widgetHandler:VisibleUnitsChanged(visibleUnits, numVisibleUnits)
+	tracy.ZoneBeginN("W:VisibleUnitsChanged")
+	for _, w in ipairs(self.VisibleUnitsChangedList) do
+		tracy.ZoneBeginN(w._tracyVisibleUnitsChangedName)
+		w:VisibleUnitsChanged(visibleUnits, numVisibleUnits)
+		tracy.ZoneEnd()
+	end
+	tracy.ZoneEnd()
+end
+
+function widgetHandler:AlliedUnitAdded(unitID, unitDefID, unitTeam)
+	tracy.ZoneBeginN("W:AlliedUnitAdded")
+	for _, w in ipairs(self.AlliedUnitAddedList) do
+		w:AlliedUnitAdded(unitID, unitDefID, unitTeam)
+	end
+	tracy.ZoneEnd()
+end
+
+function widgetHandler:AlliedUnitRemoved(unitID, unitDefID, unitTeam)
+	tracy.ZoneBeginN("W:AlliedUnitRemoved")
+	for _, w in ipairs(self.AlliedUnitRemovedList) do
+		w:AlliedUnitRemoved(unitID, unitDefID, unitTeam)
+	end
+	tracy.ZoneEnd()
+end
+
+function widgetHandler:AlliedUnitsChanged(visibleUnits, numVisibleUnits)
+	tracy.ZoneBeginN("W:AlliedUnitsChanged")
+	for _, w in ipairs(self.AlliedUnitsChangedList) do
+		w:AlliedUnitsChanged(visibleUnits, numVisibleUnits)
+	end
+	tracy.ZoneEnd()
+end
+
+--------------------------------------------------------------------------------
+--
+--  GFX
+--
+
+function widgetHandler:VisibleExplosion(px, py, pz, weaponID, ownerID)
+	self:VisibleExplosionBatch({ px, py, pz, weaponID, ownerID }, 5)
+end
+
+function widgetHandler:Barrelfire(px, py, pz, weaponID, ownerID)
+	self:BarrelfireBatch({ px, py, pz, weaponID, ownerID }, 5)
+end
+
+-- a sim frame's events as px, py, pz, weaponID, ownerID runs: batch widgets get the array,
+-- the others one call per event
+function widgetHandler:VisibleExplosionBatch(events, count)
+	tracy.ZoneBeginN("W:VisibleExplosionBatch")
+	for _, w in ipairs(self.VisibleExplosionBatchList) do
+		w:VisibleExplosionBatch(events, count)
+	end
+	for _, w in ipairs(self.VisibleExplosionList) do
+		for i = 1, count, 5 do
+			w:VisibleExplosion(events[i], events[i + 1], events[i + 2], events[i + 3], events[i + 4])
+		end
+	end
+	tracy.ZoneEnd()
+end
+
+function widgetHandler:BarrelfireBatch(events, count)
+	tracy.ZoneBeginN("W:BarrelfireBatch")
+	for _, w in ipairs(self.BarrelfireBatchList) do
+		w:BarrelfireBatch(events, count)
+	end
+	for _, w in ipairs(self.BarrelfireList) do
+		for i = 1, count, 5 do
+			w:Barrelfire(events[i], events[i + 1], events[i + 2], events[i + 3], events[i + 4])
+		end
+	end
+	tracy.ZoneEnd()
+end
+
+function widgetHandler:CrashingAircraft(unitID, unitDefID, unitTeam)
+	tracy.ZoneBeginN("W:CrashingAircraft")
+	for _, w in ipairs(self.CrashingAircraftList) do
+		w:CrashingAircraft(unitID, unitDefID, unitTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:SendStats(unitDefID, n, ts, dmgDealt, dmgRec, minutes, kills, killedCost)
+	tracy.ZoneBeginN("W:SendStats")
+	for _, w in ipairs(self.SendStatsList) do
+		w:SendStats(unitDefID, n, ts, dmgDealt, dmgRec, minutes, kills, killedCost)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:SendStats_GameMode(mode)
+	tracy.ZoneBeginN("W:SendStats_GameMode")
+	for _, w in ipairs(self.SendStats_GameModeList) do
+		w:SendStats_GameMode(mode)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:ActivityEvent(playerID)
+	tracy.ZoneBeginN("W:ActivityEvent")
+	for _, w in ipairs(self.ActivityEventList) do
+		w:ActivityEvent(playerID)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:FpsEvent(playerID, fps)
+	tracy.ZoneBeginN("W:FpsEvent")
+	for _, w in ipairs(self.FpsEventList) do
+		w:FpsEvent(playerID, fps)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:ApmEvent(teamID, apm)
+	tracy.ZoneBeginN("W:ApmEvent")
+	for _, w in ipairs(self.ApmEventList) do
+		w:ApmEvent(teamID, apm)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:GpuMemEvent(playerID, mem)
+	tracy.ZoneBeginN("W:GpuMemEvent")
+	for _, w in ipairs(self.GpuMemEventList) do
+		w:GpuMemEvent(playerID, mem)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:LuaMemEvent(playerID, mem)
+	tracy.ZoneBeginN("W:LuaMemEvent")
+	for _, w in ipairs(self.LuaMemEventList) do
+		w:LuaMemEvent(playerID, mem)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:SystemEvent(playerID, systemData)
+	tracy.ZoneBeginN("W:SystemEvent")
+	for _, w in ipairs(self.SystemEventList) do
+		w:SystemEvent(playerID, systemData)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:RankingEvent(ranking)
+	tracy.ZoneBeginN("W:RankingEvent")
+	for _, w in ipairs(self.RankingEventList) do
+		w:RankingEvent(ranking)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:MouseCursorEvent(playerID, x1, z1, x2, z2, click)
+	tracy.ZoneBeginN("W:MouseCursorEvent")
+	for _, w in ipairs(self.MouseCursorEventList) do
+		w:MouseCursorEvent(playerID, x1, z1, x2, z2, click)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:CameraBroadcastEvent(playerID, cameraState)
+	tracy.ZoneBeginN("W:CameraBroadcastEvent")
+	for _, w in ipairs(self.CameraBroadcastEventList) do
+		w:CameraBroadcastEvent(playerID, cameraState)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:FeatureReclaimStartedETA(featureID, step)
+	tracy.ZoneBeginN("W:FeatureReclaimStartedETA")
+	for _, w in ipairs(self.FeatureReclaimStartedETAList) do
+		w:FeatureReclaimStartedETA(featureID, step)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitBuildspeedDebuffHealthbars(unitID, startFrame, expireFrame)
+	tracy.ZoneBeginN("W:UnitBuildspeedDebuffHealthbars")
+	for _, w in ipairs(self.UnitBuildspeedDebuffHealthbarsList) do
+		w:UnitBuildspeedDebuffHealthbars(unitID, startFrame, expireFrame)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitBuildspeedDebuffEndHealthbars(unitID)
+	tracy.ZoneBeginN("W:UnitBuildspeedDebuffEndHealthbars")
+	for _, w in ipairs(self.UnitBuildspeedDebuffEndHealthbarsList) do
+		w:UnitBuildspeedDebuffEndHealthbars(unitID)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:GadgetAddMessage(msg)
+	tracy.ZoneBeginN("W:GadgetAddMessage")
+	for _, w in ipairs(self.GadgetAddMessageList) do
+		w:GadgetAddMessage(msg)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:GadgetReceiveAwards(awards)
+	tracy.ZoneBeginN("W:GadgetReceiveAwards")
+	for _, w in ipairs(self.GadgetReceiveAwardsList) do
+		w:GadgetReceiveAwards(awards)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitScriptLight(unitID, unitDefID, lightIndex, param)
+	tracy.ZoneBeginN("W:UnitScriptLight")
+	for _, w in ipairs(self.UnitScriptLightList) do
+		w:UnitScriptLight(unitID, unitDefID, lightIndex, param)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:NanoParticleUpdate(events, eventCount, gameFrame)
+	tracy.ZoneBeginN("W:NanoParticleUpdate")
+	local list = self.NanoParticleUpdateList
+	for i = #list, 1, -1 do
+		list[i]:NanoParticleUpdate(events, eventCount, gameFrame)
+	end
+	tracy.ZoneEnd()
+end
+
+function widgetHandler:UnitScriptDistortion(unitID, unitDefID, distortionIndex, param)
+	tracy.ZoneBeginN("W:UnitScriptDistortion")
+	for _, w in ipairs(self.UnitScriptDistortionList) do
+		w:UnitScriptDistortion(unitID, unitDefID, distortionIndex, param)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitScriptDecal(unitID, unitDefID, decalIndex, posx, posz, heading)
+	tracy.ZoneBeginN("W:UnitScriptDecal")
+	for _, w in ipairs(self.UnitScriptDecalList) do
+		w:UnitScriptDecal(unitID, unitDefID, decalIndex, posx, posz, heading)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:GadgetRemoveGrass(posx, posz, radius)
+	tracy.ZoneBeginN("W:GadgetRemoveGrass")
+	for _, w in ipairs(self.GadgetRemoveGrassList) do
+		w:GadgetRemoveGrass(posx, posz, radius)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:GadgetCoopStartPoint(playerID, x, y, z)
+	tracy.ZoneBeginN("W:GadgetCoopStartPoint")
+	for _, w in ipairs(self.GadgetCoopStartPointList) do
+		w:GadgetCoopStartPoint(playerID, x, y, z)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:NotificationEvent(msg)
+	tracy.ZoneBeginN("W:NotificationEvent")
+	for _, w in ipairs(self.NotificationEventList) do
+		w:NotificationEvent(msg)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:NightFactorChanged(red, green, blue, shadow, altitude)
+	tracy.ZoneBeginN("W:NightFactorChanged")
+	for _, w in ipairs(self.NightFactorChangedList) do
+		w:NightFactorChanged(red, green, blue, shadow, altitude)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:ScavEvent(args)
+	tracy.ZoneBeginN("W:ScavEvent")
+	for _, w in ipairs(self.ScavEventList) do
+		w:ScavEvent(args)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:RaptorEvent(args)
+	tracy.ZoneBeginN("W:RaptorEvent")
+	for _, w in ipairs(self.RaptorEventList) do
+		w:RaptorEvent(args)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:FeatureReclaimStartedHealthbars(featureID, step)
+	tracy.ZoneBeginN("W:FeatureReclaimStartedHealthbars")
+	for _, w in ipairs(self.FeatureReclaimStartedHealthbarsList) do
+		w:FeatureReclaimStartedHealthbars(featureID, step)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitCaptureStartedHealthbars(unitID, step)
+	tracy.ZoneBeginN("W:UnitCaptureStartedHealthbars")
+	for _, w in ipairs(self.UnitCaptureStartedHealthbarsList) do
+		w:UnitCaptureStartedHealthbars(unitID, step)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:ProjectileCreatedReloadHB(projectileID, ownerID, weaponID)
+	tracy.ZoneBeginN("W:ProjectileCreatedReloadHB")
+	for _, w in ipairs(self.ProjectileCreatedReloadHBList) do
+		w:ProjectileCreatedReloadHB(projectileID, ownerID, weaponID)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitParalyzeDamageHealthbars(unitID, unitDefID, damage)
+	tracy.ZoneBeginN("W:UnitParalyzeDamageHealthbars")
+	for _, w in ipairs(self.UnitParalyzeDamageHealthbarsList) do
+		w:UnitParalyzeDamageHealthbars(unitID, unitDefID, damage)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:UnitParalyzeDamageEffect(unitID, unitDefID, damage)
+	tracy.ZoneBeginN("W:UnitParalyzeDamageEffect")
+	for _, w in ipairs(self.UnitParalyzeDamageEffectList) do
+		w:UnitParalyzeDamageEffect(unitID, unitDefID, damage)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:SelectedUnitsClear(playerID)
+	tracy.ZoneBeginN("W:SelectedUnitsClear")
+	for _, w in ipairs(self.SelectedUnitsClearList) do
+		w:SelectedUnitsClear(playerID)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:SelectedUnitsSet(playerID, units, unitCount)
+	tracy.ZoneBeginN("W:SelectedUnitsSet")
+	for _, w in ipairs(self.SelectedUnitsSetList) do
+		w:SelectedUnitsSet(playerID, units, unitCount)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:SelectedUnitsBatchUpdate(playerID, addUnits, addCount, remUnits, remCount)
+	tracy.ZoneBeginN("W:SelectedUnitsBatchUpdate")
+	for _, w in ipairs(self.SelectedUnitsBatchUpdateList) do
+		w:SelectedUnitsBatchUpdate(playerID, addUnits, addCount, remUnits, remCount)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:SelectedUnitsRemove(playerID, unitID)
+	tracy.ZoneBeginN("W:SelectedUnitsRemove")
+	for _, w in ipairs(self.SelectedUnitsRemoveList) do
+		w:SelectedUnitsRemove(playerID, unitID)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:SelectedUnitsAdd(playerID, unitID)
+	tracy.ZoneBeginN("W:SelectedUnitsAdd")
+	for _, w in ipairs(self.SelectedUnitsAddList) do
+		w:SelectedUnitsAdd(playerID, unitID)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:LavaRenderState(tideLevel, heatDistortX, heatDistortZ)
+	tracy.ZoneBeginN("W:LavaRenderState")
+	for _, w in ipairs(self.LavaRenderStateList) do
+		w:LavaRenderState(tideLevel, heatDistortX, heatDistortZ)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+--------------------------------------------------------------------------------
+--
+--  Feature call-ins
+--
+
+function widgetHandler:FeatureCreated(featureID, allyTeam)
+	tracy.ZoneBeginN("W:FeatureCreated")
+	for _, w in ipairs(self.FeatureCreatedList) do
+		w:FeatureCreated(featureID, allyTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+function widgetHandler:FeatureDestroyed(featureID, allyTeam)
+	tracy.ZoneBeginN("W:FeatureDestroyed")
+	for _, w in ipairs(self.FeatureDestroyedList) do
+		w:FeatureDestroyed(featureID, allyTeam)
+	end
+	tracy.ZoneEnd()
+	return
+end
+
+--------------------------------------------------------------------------------
+--------------------------------------------------------------------------------
+
+widgetHandler:Initialize()

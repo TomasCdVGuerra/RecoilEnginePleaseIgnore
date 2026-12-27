@@ -15,8 +15,10 @@
 #include "System/Log/ILog.h"
 
 #include "System/Config/ConfigHandler.h"
+#include "Rendering/UniformConstants.h"
 
 #include <algorithm>
+#include <regex>
 #ifdef DEBUG
 	#include <cstring> // strncmp
 #endif
@@ -97,18 +99,9 @@ namespace Shader {
 			src->erase(pos, eol - pos);
 
 	#if defined(__APPLE__)
-			// macOS Core Profile requires at least GLSL 150 (OpenGL 3.2+) and max GLSL 410 (OpenGL 4.1).
-			if (version->find("#version 100") != std::string::npos ||
-			    version->find("#version 110") != std::string::npos ||
-			    version->find("#version 120") != std::string::npos ||
-			    version->find("#version 130") != std::string::npos ||
-			    version->find("#version 140") != std::string::npos) {
-				*version = "#version 150\n";
-			} else if (version->find("#version 420") != std::string::npos ||
-			           version->find("#version 430") != std::string::npos ||
-			           version->find("#version 440") != std::string::npos ||
-			           version->find("#version 450") != std::string::npos ||
-			           version->find("#version 460") != std::string::npos) {
+			// macOS Core Profile is OpenGL 4.1. Use GLSL 410 so modern Core Profile features
+			// like layout(location = ...) are supported.
+			if (version->find("#version 410") == std::string::npos) {
 				*version = "#version 410\n";
 			}
 			auto compPos = version->find("compatibility");
@@ -211,62 +204,79 @@ namespace Shader {
 
 		std::string compatHeader;
 		compatHeader += "// APPLE CORE PROFILE COMPATIBILITY\n";
+
 		if (type == GL_VERTEX_SHADER) {
-			compatHeader += "#define attribute in\n";
-			compatHeader += "#define varying out\n";
+			if (HasIdentifier(sourceStr, "attribute")) {
+				compatHeader += "#define attribute in\n";
+			}
+			if (HasIdentifier(sourceStr, "varying")) {
+				compatHeader += "#define varying out\n";
+			}
 
 			if (HasIdentifier(sourceStr, "gl_Vertex")) {
+				compatHeader += "layout(location = 0) in vec4 recoil_Vertex;\n";
 				compatHeader += "#define gl_Vertex recoil_Vertex\n";
-				compatHeader += "in vec4 recoil_Vertex;\n";
 			}
 			if (HasIdentifier(sourceStr, "gl_Normal")) {
+				compatHeader += "layout(location = 1) in vec3 recoil_Normal;\n";
 				compatHeader += "#define gl_Normal recoil_Normal\n";
-				compatHeader += "in vec3 recoil_Normal;\n";
 			}
 			if (HasIdentifier(sourceStr, "gl_MultiTexCoord0")) {
+				compatHeader += "layout(location = 4) in vec4 recoil_MultiTexCoord0;\n";
 				compatHeader += "#define gl_MultiTexCoord0 recoil_MultiTexCoord0\n";
-				compatHeader += "in vec4 recoil_MultiTexCoord0;\n";
 			}
 			if (HasIdentifier(sourceStr, "gl_MultiTexCoord1")) {
+				compatHeader += "layout(location = 5) in vec4 recoil_MultiTexCoord1;\n";
 				compatHeader += "#define gl_MultiTexCoord1 recoil_MultiTexCoord1\n";
-				compatHeader += "in vec4 recoil_MultiTexCoord1;\n";
-			}
-			if (HasIdentifier(sourceStr, "gl_Color")) {
-				compatHeader += "#define gl_Color recoil_Color\n";
-				compatHeader += "in vec4 recoil_Color;\n";
-			}
-			if (HasIdentifier(sourceStr, "gl_ClipVertex")) {
-				compatHeader += "#define gl_ClipVertex recoil_ClipVertex\n";
-				compatHeader += "vec4 recoil_ClipVertex;\n";
-			}
-			if (HasIdentifier(sourceStr, "gl_TexCoord")) {
-				compatHeader += "#define gl_TexCoord recoil_TexCoord\n";
-				compatHeader += "out vec4 recoil_TexCoord[8];\n";
-			}
-			if (HasIdentifier(sourceStr, "gl_Fog")) {
-				compatHeader += "#define gl_Fog recoil_Fog\n";
-				compatHeader += "struct FogParameters { vec4 color; float density; float start; float end; float scale; };\n";
-				compatHeader += "const FogParameters recoil_Fog = FogParameters(vec4(0.7, 0.7, 0.8, 1.0), 0.001, 100.0, 10000.0, 1.0);\n";
-			}
-		} else if (type == GL_FRAGMENT_SHADER) {
-			compatHeader += "#define varying in\n";
-			if (HasIdentifier(sourceStr, "gl_TexCoord")) {
-				compatHeader += "#define gl_TexCoord recoil_TexCoord\n";
-				compatHeader += "in vec4 recoil_TexCoord[8];\n";
-			}
-			if (HasIdentifier(sourceStr, "gl_Color")) {
-				compatHeader += "#define gl_Color recoil_Color\n";
-				compatHeader += "in vec4 recoil_Color;\n";
 			}
 			if (HasIdentifier(sourceStr, "gl_SecondaryColor")) {
+				compatHeader += "layout(location = 6) in vec4 recoil_SecondaryColor;\n";
 				compatHeader += "#define gl_SecondaryColor recoil_SecondaryColor\n";
-				compatHeader += "in vec4 recoil_SecondaryColor;\n";
 			}
+			if (HasIdentifier(sourceStr, "gl_Color")) {
+				compatHeader += "layout(location = 15) in vec4 recoil_Color;\n";
+				compatHeader += "#define gl_Color recoil_Color\n";
+			}
+
+			if (HasIdentifier(sourceStr, "gl_TexCoord")) {
+				compatHeader += "out vec4 recoil_TexCoord[8];\n";
+				compatHeader += "#define gl_TexCoord recoil_TexCoord\n";
+			}
+			if (HasIdentifier(sourceStr, "gl_FogFragCoord")) {
+				compatHeader += "out float recoil_FogFragCoord;\n";
+				compatHeader += "#define gl_FogFragCoord recoil_FogFragCoord\n";
+			}
+			if (HasIdentifier(sourceStr, "gl_ClipVertex")) {
+				compatHeader += "vec4 recoil_ClipVertex;\n";
+				compatHeader += "#define gl_ClipVertex recoil_ClipVertex\n";
+			}
+
 			if (HasIdentifier(sourceStr, "gl_Fog")) {
+				compatHeader += "struct recoil_FogParameters { vec4 color; float density; float start; float end; float scale; };\n";
+				compatHeader += "const recoil_FogParameters recoil_Fog = recoil_FogParameters(vec4(0.7, 0.7, 0.8, 0.0), 0.0, 1000.0, 100000.0, 1.0 / (100000.0 - 1000.0));\n";
 				compatHeader += "#define gl_Fog recoil_Fog\n";
-				compatHeader += "struct FogParameters { vec4 color; float density; float start; float end; float scale; };\n";
-				compatHeader += "const FogParameters recoil_Fog = FogParameters(vec4(0.7, 0.7, 0.8, 1.0), 0.001, 100.0, 10000.0, 1.0);\n";
 			}
+		} else if (type == GL_FRAGMENT_SHADER) {
+			if (HasIdentifier(sourceStr, "varying")) {
+				compatHeader += "#define varying in\n";
+			}
+			if (HasIdentifier(sourceStr, "gl_TexCoord")) {
+				compatHeader += "in vec4 recoil_TexCoord[8];\n";
+				compatHeader += "#define gl_TexCoord recoil_TexCoord\n";
+			}
+			if (HasIdentifier(sourceStr, "gl_FogFragCoord")) {
+				compatHeader += "in float recoil_FogFragCoord;\n";
+				compatHeader += "#define gl_FogFragCoord recoil_FogFragCoord\n";
+			}
+			if (HasIdentifier(sourceStr, "gl_Color")) {
+				compatHeader += "in vec4 recoil_Color;\n";
+				compatHeader += "#define gl_Color recoil_Color\n";
+			}
+			if (HasIdentifier(sourceStr, "gl_SecondaryColor")) {
+				compatHeader += "in vec4 recoil_SecondaryColor;\n";
+				compatHeader += "#define gl_SecondaryColor recoil_SecondaryColor\n";
+			}
+
 			if (HasIdentifier(sourceStr, "gl_FragData")) {
 				compatHeader += "out vec4 recoil_FragData[8];\n";
 				compatHeader += "#define gl_FragData recoil_FragData\n";
@@ -275,6 +285,7 @@ namespace Shader {
 				compatHeader += "out vec4 recoil_FragColor;\n";
 				compatHeader += "#define gl_FragColor recoil_FragColor\n";
 			}
+
 			if (HasIdentifier(sourceStr, "texture2D")) {
 				compatHeader += "#define texture2D texture\n";
 			}
@@ -290,9 +301,14 @@ namespace Shader {
 			if (HasIdentifier(sourceStr, "shadow2DProj")) {
 				compatHeader += "#define shadow2DProj(s, coord) vec4(textureProj(s, coord))\n";
 			}
+
+			if (HasIdentifier(sourceStr, "gl_Fog")) {
+				compatHeader += "struct recoil_FogParameters { vec4 color; float density; float start; float end; float scale; };\n";
+				compatHeader += "const recoil_FogParameters recoil_Fog = recoil_FogParameters(vec4(0.7, 0.7, 0.8, 0.0), 0.0, 1000.0, 100000.0, 1.0 / (100000.0 - 1000.0));\n";
+				compatHeader += "#define gl_Fog recoil_Fog\n";
+			}
 		}
 
-		// Light source emulation for both vertex and fragment shaders
 		if (HasIdentifier(sourceStr, "gl_LightSource")) {
 			compatHeader += "struct recoil_LightSourceParameters {\n"
 			                "\tvec4 position;\n"
@@ -311,53 +327,74 @@ namespace Shader {
 			                "#define gl_LightSourceParameters recoil_LightSourceParameters\n";
 		}
 
-		// Matrix UBO emulation for legacy built-in matrices across any shader stage
-		if ((HasIdentifier(sourceStr, "gl_ModelViewProjectionMatrix") ||
-		     HasIdentifier(sourceStr, "gl_ModelViewMatrix") ||
-		     HasIdentifier(sourceStr, "gl_ModelViewMatrixInverse") ||
-		     HasIdentifier(sourceStr, "gl_ProjectionMatrix") ||
-		     HasIdentifier(sourceStr, "gl_ProjectionMatrixInverse") ||
-		     HasIdentifier(sourceStr, "gl_NormalMatrix")) &&
-		    sourceStr.find("UniformMatricesBuffer") == std::string::npos &&
-		    defFlags.find("UniformMatricesBuffer") == std::string::npos) {
-			compatHeader += "layout(std140) uniform UniformMatricesBuffer {\n"
-			                "\tmat4 screenView;\n"
-			                "\tmat4 screenProj;\n"
-			                "\tmat4 screenViewProj;\n"
-			                "\tmat4 cameraView;\n"
-			                "\tmat4 cameraProj;\n"
-			                "\tmat4 cameraViewProj;\n"
-			                "\tmat4 cameraBillboardView;\n"
-			                "\tmat4 cameraViewInv;\n"
-			                "\tmat4 cameraProjInv;\n"
-			                "\tmat4 cameraViewProjInv;\n"
-			                "\tmat4 shadowView;\n"
-			                "\tmat4 shadowProj;\n"
-			                "\tmat4 shadowViewProj;\n"
-			                "\tmat4 reflectionView;\n"
-			                "\tmat4 reflectionProj;\n"
-			                "\tmat4 reflectionViewProj;\n"
-			                "\tmat4 orthoProj01;\n"
-			                "\tmat4 mmDrawView;\n"
-			                "\tmat4 mmDrawProj;\n"
-			                "\tmat4 mmDrawViewProj;\n"
-			                "\tmat4 mmDrawIMMView;\n"
-			                "\tmat4 mmDrawIMMProj;\n"
-			                "\tmat4 mmDrawIMMViewProj;\n"
-			                "\tmat4 mmDrawDimView;\n"
-			                "\tmat4 mmDrawDimProj;\n"
-			                "\tmat4 mmDrawDimViewProj;\n"
-			                "};\n"
-			                "#define gl_ModelViewProjectionMatrix cameraViewProj\n"
-			                "#define gl_ModelViewMatrix cameraView\n"
-			                "#define gl_ModelViewMatrixInverse cameraViewInv\n"
-			                "#define gl_ProjectionMatrix cameraProj\n"
-			                "#define gl_ProjectionMatrixInverse cameraProjInv\n"
-			                "#define gl_NormalMatrix transpose(mat3(cameraViewInv))\n";
+		if (HasIdentifier(sourceStr, "gl_ModelViewMatrix")) {
+			compatHeader += "uniform mat4 recoil_ModelViewMatrix;\n";
+			compatHeader += "#define gl_ModelViewMatrix recoil_ModelViewMatrix\n";
 		}
+		if (HasIdentifier(sourceStr, "gl_ModelViewMatrixInverse")) {
+			compatHeader += "uniform mat4 recoil_ModelViewMatrixInverse;\n";
+			compatHeader += "#define gl_ModelViewMatrixInverse recoil_ModelViewMatrixInverse\n";
+		}
+		if (HasIdentifier(sourceStr, "gl_ProjectionMatrix")) {
+			compatHeader += "uniform mat4 recoil_ProjectionMatrix;\n";
+			compatHeader += "#define gl_ProjectionMatrix recoil_ProjectionMatrix\n";
+		}
+		if (HasIdentifier(sourceStr, "gl_ProjectionMatrixInverse")) {
+			compatHeader += "uniform mat4 recoil_ProjectionMatrixInverse;\n";
+			compatHeader += "#define gl_ProjectionMatrixInverse recoil_ProjectionMatrixInverse\n";
+		}
+		if (HasIdentifier(sourceStr, "gl_NormalMatrix")) {
+			compatHeader += "uniform mat3 recoil_NormalMatrix;\n";
+			compatHeader += "#define gl_NormalMatrix recoil_NormalMatrix\n";
+		}
+		if (HasIdentifier(sourceStr, "gl_ModelViewProjectionMatrix")) {
+			compatHeader += "uniform mat4 recoil_ModelViewProjectionMatrix;\n";
+			compatHeader += "#define gl_ModelViewProjectionMatrix recoil_ModelViewProjectionMatrix\n";
+		}
+		if (HasIdentifier(sourceStr, "gl_ModelViewProjectionMatrixInverse")) {
+			compatHeader += "uniform mat4 recoil_ModelViewProjectionMatrixInverse;\n";
+			compatHeader += "#define gl_ModelViewProjectionMatrixInverse recoil_ModelViewProjectionMatrixInverse\n";
+		}
+
 		return compatHeader;
 #else
 		return "";
+#endif
+	}
+
+	void StripLayoutBinding(std::string& str)
+	{
+#if defined(__APPLE__)
+		static const std::regex layoutRegex(R"(layout\s*\(([^)]*)\))");
+		static const std::regex bindComma(R"(,\s*binding\s*=\s*\d+)");
+		static const std::regex commaBind(R"(binding\s*=\s*\d+\s*,\s*)");
+		static const std::regex singleBind(R"(binding\s*=\s*\d+)");
+
+		std::string result;
+		auto begin = std::sregex_iterator(str.begin(), str.end(), layoutRegex);
+		auto end = std::sregex_iterator();
+		if (begin == end)
+			return;
+
+		size_t lastPos = 0;
+		for (auto it = begin; it != end; ++it) {
+			std::smatch m = *it;
+			result.append(str, lastPos, m.position() - lastPos);
+			lastPos = m.position() + m.length();
+
+			std::string inner = m[1].str();
+			if (inner.find("binding") != std::string::npos) {
+				inner = std::regex_replace(inner, bindComma, "");
+				inner = std::regex_replace(inner, commaBind, "");
+				inner = std::regex_replace(inner, singleBind, "");
+				if (inner.find_first_not_of(" \t\r\n") == std::string::npos) {
+					inner = "std140";
+				}
+			}
+			result += "layout(" + inner + ")";
+		}
+		result.append(str, lastPos, str.size() - lastPos);
+		str = std::move(result);
 #endif
 	}
 }
@@ -394,8 +431,10 @@ namespace Shader {
 
 #if defined(__APPLE__)
 		if (versionStr.empty()) {
-			versionStr = "#version 150\n";
+			versionStr = "#version 410\n";
 		}
+		StripLayoutBinding(sourceStr);
+		StripLayoutBinding(defFlags);
 		std::string compatHeader = GetAppleCompatHeader(type, sourceStr, defFlags);
 #endif
 
@@ -930,7 +969,15 @@ namespace Shader {
 			if (IsValid() && glGetUniformBlockIndex != nullptr && glUniformBlockBinding != nullptr) {
 				GLuint blockIdx = glGetUniformBlockIndex(objID, "UniformMatricesBuffer");
 				if (blockIdx != GL_INVALID_INDEX) {
-					glUniformBlockBinding(objID, blockIdx, 0);
+					glUniformBlockBinding(objID, blockIdx, UniformConstants::UBO_MATRIX_IDX);
+				}
+				blockIdx = glGetUniformBlockIndex(objID, "UniformMatrixBuffer");
+				if (blockIdx != GL_INVALID_INDEX) {
+					glUniformBlockBinding(objID, blockIdx, UniformConstants::UBO_MATRIX_IDX);
+				}
+				blockIdx = glGetUniformBlockIndex(objID, "UniformParamsBuffer");
+				if (blockIdx != GL_INVALID_INDEX) {
+					glUniformBlockBinding(objID, blockIdx, UniformConstants::UBO_PARAMS_IDX);
 				}
 			}
 #endif

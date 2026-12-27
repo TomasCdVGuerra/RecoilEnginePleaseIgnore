@@ -52,6 +52,8 @@
 #include "Rendering/UniformConstants.h"
 #include "Rendering/Map/InfoTexture/IInfoTextureHandler.h"
 #include "Rendering/Textures/NamedTextures.h"
+#include "Rendering/Screenshot.h"
+#include "System/Platform/WindowManagerHelper.h"
 #include "Lua/LuaGaia.h"
 #include "Lua/LuaHandle.h"
 #include "Lua/LuaDebugExtra.h"
@@ -758,6 +760,9 @@ void CGame::PreLoadRendering()
 void CGame::PostLoadRendering() {
 	ZoneScoped;
 	worldDrawer.InitPost();
+#ifdef __APPLE__
+	WindowManagerHelper::MakeWindowActive(globalRendering->GetWindow());
+#endif
 }
 
 
@@ -1549,6 +1554,8 @@ bool CGame::Draw() {
 
 	glEnable(GL_DEPTH_TEST);
 	glLoadIdentity();
+
+	TakeDeferredScreenshot();
 
 	if (videoCapturing->AllowRecord()) {
 		videoCapturing->SetLastFrameTime(globalRendering->lastFrameTime = 1000.0f / GAME_SPEED);

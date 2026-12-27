@@ -5,8 +5,10 @@
 #include "LineDrawer.h"
 
 #include <cmath>
+#include <algorithm>
 
 #include "Rendering/GlobalRendering.h"
+#include "Rendering/GL/RenderBuffers.h"
 #include "Game/UI/CommandColors.h"
 
 CLineDrawer lineDrawer;
@@ -53,7 +55,81 @@ void CLineDrawer::DrawAll()
 {
 	if (lines.empty() && stippled.empty())
 		return;
-	
+
+	if (PlatformShaderProfile::RequiresCoreShaderHeader()) {
+		auto& rb = RenderBuffer::GetTypedRenderBuffer<VA_TYPE_C>();
+		bool hasAny = false;
+
+		auto addPairs = [&](const std::vector<LinePair>& pairs) {
+			for (const auto& lp : pairs) {
+				const size_t numVerts = lp.verts.size() / 3;
+				const size_t numCols = lp.colors.size() / 4;
+				const size_t count = std::min(numVerts, numCols);
+				if (count < 2)
+					continue;
+
+				if (lp.type == GL_LINES) {
+					for (size_t i = 0; i + 1 < count; i += 2) {
+						const SColor c0(
+							static_cast<uint8_t>(std::clamp(lp.colors[i * 4 + 0], 0.0f, 1.0f) * 255.0f),
+							static_cast<uint8_t>(std::clamp(lp.colors[i * 4 + 1], 0.0f, 1.0f) * 255.0f),
+							static_cast<uint8_t>(std::clamp(lp.colors[i * 4 + 2], 0.0f, 1.0f) * 255.0f),
+							static_cast<uint8_t>(std::clamp(lp.colors[i * 4 + 3], 0.0f, 1.0f) * 255.0f)
+						);
+						const SColor c1(
+							static_cast<uint8_t>(std::clamp(lp.colors[(i + 1) * 4 + 0], 0.0f, 1.0f) * 255.0f),
+							static_cast<uint8_t>(std::clamp(lp.colors[(i + 1) * 4 + 1], 0.0f, 1.0f) * 255.0f),
+							static_cast<uint8_t>(std::clamp(lp.colors[(i + 1) * 4 + 2], 0.0f, 1.0f) * 255.0f),
+							static_cast<uint8_t>(std::clamp(lp.colors[(i + 1) * 4 + 3], 0.0f, 1.0f) * 255.0f)
+						);
+						rb.AddLine(
+							{ float3(lp.verts[i * 3 + 0], lp.verts[i * 3 + 1], lp.verts[i * 3 + 2]), c0 },
+							{ float3(lp.verts[(i + 1) * 3 + 0], lp.verts[(i + 1) * 3 + 1], lp.verts[(i + 1) * 3 + 2]), c1 }
+						);
+						hasAny = true;
+					}
+				} else {
+					for (size_t i = 0; i + 1 < count; ++i) {
+						const SColor c0(
+							static_cast<uint8_t>(std::clamp(lp.colors[i * 4 + 0], 0.0f, 1.0f) * 255.0f),
+							static_cast<uint8_t>(std::clamp(lp.colors[i * 4 + 1], 0.0f, 1.0f) * 255.0f),
+							static_cast<uint8_t>(std::clamp(lp.colors[i * 4 + 2], 0.0f, 1.0f) * 255.0f),
+							static_cast<uint8_t>(std::clamp(lp.colors[i * 4 + 3], 0.0f, 1.0f) * 255.0f)
+						);
+						const SColor c1(
+							static_cast<uint8_t>(std::clamp(lp.colors[(i + 1) * 4 + 0], 0.0f, 1.0f) * 255.0f),
+							static_cast<uint8_t>(std::clamp(lp.colors[(i + 1) * 4 + 1], 0.0f, 1.0f) * 255.0f),
+							static_cast<uint8_t>(std::clamp(lp.colors[(i + 1) * 4 + 2], 0.0f, 1.0f) * 255.0f),
+							static_cast<uint8_t>(std::clamp(lp.colors[(i + 1) * 4 + 3], 0.0f, 1.0f) * 255.0f)
+						);
+						rb.AddLine(
+							{ float3(lp.verts[i * 3 + 0], lp.verts[i * 3 + 1], lp.verts[i * 3 + 2]), c0 },
+							{ float3(lp.verts[(i + 1) * 3 + 0], lp.verts[(i + 1) * 3 + 1], lp.verts[(i + 1) * 3 + 2]), c1 }
+						);
+						hasAny = true;
+					}
+				}
+			}
+		};
+
+		addPairs(lines);
+		addPairs(stippled);
+
+		if (hasAny) {
+			glDisable(GL_DEPTH_TEST);
+			auto& shader = rb.GetShader();
+			shader.Enable();
+			PlatformShaderProfile::UploadCoreMvpMatrix(&shader, false);
+			rb.DrawElements(GL_LINES);
+			shader.Disable();
+			glEnable(GL_DEPTH_TEST);
+		}
+
+		lines.clear();
+		stippled.clear();
+		return;
+	}
+
 	glEnableClientState(GL_VERTEX_ARRAY);
 	glEnableClientState(GL_COLOR_ARRAY);
 

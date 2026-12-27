@@ -974,8 +974,18 @@ bool CDDSImage::upload_texture2D(unsigned int imageIndex, int target) const
             glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         }
 
-        glTexImage2D(target, 0, m_components, image.get_width(),
-            image.get_height(), 0, m_format, GL_UNSIGNED_BYTE,
+        GLenum uploadFormat = m_format;
+        GLint internalFormat = (uploadFormat == GL_BGRA || uploadFormat == GL_RGBA) ? GL_RGBA8 :
+                               (uploadFormat == GL_BGR || uploadFormat == GL_RGB) ? GL_RGB8 :
+                               (uploadFormat == GL_LUMINANCE) ? GL_R8 :
+                               (m_components == 4) ? GL_RGBA8 :
+                               (m_components == 3) ? GL_RGB8 :
+                               (m_components == 1) ? GL_R8 : GL_RGBA8;
+        if (uploadFormat == GL_LUMINANCE)
+            uploadFormat = GL_RED;
+
+        glTexImage2D(target, 0, internalFormat, image.get_width(),
+            image.get_height(), 0, uploadFormat, GL_UNSIGNED_BYTE,
             image);
 
         // load all mipmaps
@@ -983,8 +993,8 @@ bool CDDSImage::upload_texture2D(unsigned int imageIndex, int target) const
         {
             const CSurface &mipmap = image.get_mipmap(i);
 
-            glTexImage2D(target, i+1, m_components, mipmap.get_width(),
-                mipmap.get_height(), 0, m_format, GL_UNSIGNED_BYTE, mipmap);
+            glTexImage2D(target, i+1, internalFormat, mipmap.get_width(),
+                mipmap.get_height(), 0, uploadFormat, GL_UNSIGNED_BYTE, mipmap);
         }
 
         if (alignment != -1)

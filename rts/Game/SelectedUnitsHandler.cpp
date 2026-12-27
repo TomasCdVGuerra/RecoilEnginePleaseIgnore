@@ -686,7 +686,7 @@ void CSelectedUnitsHandler::Draw()
 	// (or old-style, whenever the shift key is being held down)
 	if (cmdColors.buildBox[3] > 0.0f) {
 		if (!selectedUnits.empty() &&
-				((cmdColors.BuildBoxesOnShift() && KeyInput::GetKeyModState(KMOD_SHIFT)) ||
+				((cmdColors.BuildBoxesOnShift() && (KeyInput::GetKeyModState(KMOD_SHIFT) || guihandler->GetQueueKeystate() || cmdColors.AlwaysDrawQueue())) ||
 				 ((guihandler->inCommand >= 0) &&
 					(guihandler->inCommand < int(guihandler->commands.size())) &&
 					(guihandler->commands[guihandler->inCommand].id < 0)))) {
@@ -698,19 +698,11 @@ void CSelectedUnitsHandler::Draw()
 				const CUnit* builder = builderCAI->owner;
 
 				if (builder->team == gu->myTeam) {
-					if (!myColor) {
-						glColor4fv(cmdColors.buildBox);
-						myColor = true;
-					}
-					commandDrawer->DrawQuedBuildingSquares(builderCAI);
+					commandDrawer->DrawQuedBuildingSquares(builderCAI, cmdColors.buildBox);
 				}
 
 				else if (teamHandler.AlliedTeams(builder->team, gu->myTeam)) {
-					if (myColor) {
-						glColor4fv(cmdColors.allyBuildBox);
-						myColor = false;
-					}
-					commandDrawer->DrawQuedBuildingSquares(builderCAI);
+					commandDrawer->DrawQuedBuildingSquares(builderCAI, cmdColors.allyBuildBox);
 				}
 			}
 		}

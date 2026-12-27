@@ -62,6 +62,9 @@ public:
 
 	void DrawWorldBuffered(bool userDefinedBlending = false);
 
+	bool IsWorldPrint() const { return inWorldPrint; }
+	void SetInWorldPrint(bool b) { inWorldPrint = b; }
+
 	void glWorldPrint(const float3& p, const float size, const std::string& str, int options = FONT_DESCENDER | FONT_CENTER | FONT_OUTLINE | FONT_BUFFERED);
 
 	void SetViewMatrix(const CMatrix44f& mat) { viewMatrix = mat; }
@@ -137,6 +140,7 @@ public:
 private:
 	std::string fontPath;
 
+	bool inWorldPrint = false;
 	bool inBeginEndBlock = false; // implies bufferMutex is locked
 	bool autoOutlineColor = false; // auto-select outline color for in-text-colorcodes
 

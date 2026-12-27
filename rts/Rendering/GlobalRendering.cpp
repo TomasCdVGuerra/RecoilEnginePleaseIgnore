@@ -15,6 +15,7 @@
 #include "Rendering/GL/FBO.h"
 #include "Rendering/GL/glExtra.h"
 #include "Rendering/GL/glxHandler.h"
+#include "Rendering/GL/CoreMatrixTracker.h"
 #include "Rendering/UniformConstants.h"
 #include "Rendering/Fonts/glFont.h"
 #include "Rendering/Models/ModelsMemStorage.h"
@@ -552,6 +553,9 @@ SDL_GLContext CGlobalRendering::CreateGLContext(const int2 &minCtx)
 
 bool CGlobalRendering::CreateWindowAndContext(const char *title)
 {
+#ifdef __APPLE__
+	SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "0");
+#endif
 	if (SDL_Init(SDL_INIT_VIDEO) == -1)
 	{
 		LOG_L(L_FATAL, "[GR::%s] error \"%s\" initializing SDL", __func__, SDL_GetError());
@@ -673,8 +677,17 @@ bool CGlobalRendering::CreateWindowAndContext(const char *title)
 		}
 	}
 
+#if defined(__APPLE__)
+	if (globalRenderingInfo.glContextIsCore) {
+		CoreMatrixTracker::InstallHooks();
+	}
+#endif
+
 	MakeCurrentContext(false);
 	SDL_DisableScreenSaver();
+#ifdef __APPLE__
+	WindowManagerHelper::MakeWindowActive(sdlWindow);
+#endif
 	return true;
 }
 
@@ -860,7 +873,7 @@ void CGlobalRendering::CheckGLExtensions()
 
 	const bool normalizeLegacyExtensions = PlatformGLValidation::ShouldNormalizeLegacyExtensions();
 	if (normalizeLegacyExtensions) {
-		LOG_L(L_WARNING, "Normalizing legacy extension validation for macOS/MGL Core-profile context");
+		LOG_L(L_DEBUG, "Normalizing legacy extension validation for macOS/MGL Core-profile context");
 		GLAD_GL_ARB_vertex_buffer_object = 1;
 		GLAD_GL_ARB_vertex_array_object = 1;
 		GLAD_GL_ARB_map_buffer_range = 1;
@@ -928,7 +941,7 @@ void CGlobalRendering::SetGLSupportFlags()
 #ifndef HEADLESS
 	const bool normalizeShaderValidation = PlatformShaderValidation::SupportsCoreShaderPipeline();
 	if (!haveGLSL && normalizeShaderValidation)
-		LOG_L(L_WARNING, "Normalizing shader capability validation for macOS/MGL Core-profile context");
+		LOG_L(L_DEBUG, "Normalizing shader capability validation for macOS/MGL Core-profile context");
 
 	if (!haveGLSL && !normalizeShaderValidation)
 		throw unsupported_error("OpenGL shaders not supported, aborting");

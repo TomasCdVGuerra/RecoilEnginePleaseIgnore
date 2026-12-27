@@ -124,7 +124,7 @@ protected:
 	CFontTexture(const std::string& fontfile, int size, int outlinesize, float  outlineweight);
 	virtual ~CFontTexture();
 public:
-	int GetSize() const { return fontSize; }
+	int GetSize() const;
 	int GetTextureWidth() const { return texWidth; }
 	int GetTextureHeight() const { return texHeight; }
 	int   GetOutlineWidth() const { return outlineSize; }

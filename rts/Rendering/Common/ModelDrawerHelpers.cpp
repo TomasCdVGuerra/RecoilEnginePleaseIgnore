@@ -86,6 +86,7 @@ void CModelDrawerHelper::PushTransform(const CCamera* cam)
 	// set model-drawing transform; view is combined with projection
 	glMatrixMode(GL_PROJECTION);
 	glPushMatrix();
+	glLoadMatrixf(cam->GetProjectionMatrix());
 	glMultMatrixf(cam->GetViewMatrix());
 	glMatrixMode(GL_MODELVIEW);
 	glPushMatrix();

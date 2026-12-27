@@ -13,6 +13,8 @@
 #include "Sim/Units/UnitDef.h"
 #include "Sim/Features/Feature.h"
 
+#include "Rendering/GL/CoreMatrixTracker.h"
+#include "Rendering/GlobalRenderingInfo.h"
 #include "System/Misc/TracyDefs.h"
 
 
@@ -290,6 +292,15 @@ void S3DModelVAO::UnbindLegacyVertexAttribsAndVBOs() const
 void S3DModelVAO::DrawElements(GLenum prim, uint32_t vboIndxStart, uint32_t vboIndxCount) const
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+#if defined(__APPLE__)
+	if (globalRenderingInfo.glContextIsCore) {
+		GLint prog = 0;
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+		if (prog > 0) {
+			CoreMatrixTracker::UploadActiveMatrices(prog);
+		}
+	}
+#endif
 	glDrawElements(prim, vboIndxCount, GL_UNSIGNED_INT, indxVBO.GetPtr(vboIndxStart * sizeof(uint32_t)));
 }
 
