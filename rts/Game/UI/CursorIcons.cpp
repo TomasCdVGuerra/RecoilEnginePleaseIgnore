@@ -13,6 +13,7 @@
 #include "Rendering/Fonts/glFont.h"
 #include "Rendering/Units/UnitDrawer.h"
 #include "Rendering/GL/myGL.h"
+#include "Rendering/GL/RenderBuffers.h"
 #include "Sim/Units/UnitDef.h"
 #include "Sim/Units/UnitDefHandler.h"
 
@@ -90,6 +91,22 @@ void CCursorIcons::DrawCursors() const
 	auto& rb = RenderBuffer::GetTypedRenderBuffer<VA_TYPE_TC>();
 	auto& sh = rb.GetShader();
 
+	const GLboolean depthTestPrev = glIsEnabled(GL_DEPTH_TEST);
+	const GLboolean cullFacePrev = glIsEnabled(GL_CULL_FACE);
+	const GLboolean scissorTestPrev = glIsEnabled(GL_SCISSOR_TEST);
+	const GLboolean blendPrev = glIsEnabled(GL_BLEND);
+	GLint activeTexPrev = GL_TEXTURE0;
+	if (glGetIntegerv != nullptr)
+		glGetIntegerv(GL_ACTIVE_TEXTURE, &activeTexPrev);
+
+	glDisable(GL_DEPTH_TEST);
+	glDepthMask(GL_FALSE);
+	glDisable(GL_CULL_FACE);
+	glDisable(GL_SCISSOR_TEST);
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	glActiveTexture(GL_TEXTURE0);
+
 	glMatrixMode(GL_MODELVIEW);
 	glPushMatrix();
 	glLoadIdentity();
@@ -98,8 +115,17 @@ void CCursorIcons::DrawCursors() const
 	glPushMatrix();
 	glLoadMatrixf(CMatrix44f::ClipOrthoProj01(globalRendering->supportClipSpaceControl * 1.0f));
 
+	const CMatrix44f proj = CMatrix44f::ClipOrthoProj01(globalRendering->supportClipSpaceControl * 1.0f);
+	PlatformShaderProfile::SetActive2DProjMatrix(proj);
+	PlatformShaderProfile::SetActive2DMatrix(CMatrix44f::Identity());
+
 	sh.Enable();
+	sh.SetUniform("tex", 0);
+	sh.SetUniform("ucolor", 1.0f, 1.0f, 1.0f, 1.0f);
 	sh.SetUniform("alphaCtrl", 0.01f, 1.0f, 0.0f, 0.0f); // test > 0.01
+	if (PlatformShaderProfile::RequiresCoreShaderHeader()) {
+		sh.SetUniformMatrix4x4("u_mvpMatrix", false, &proj.m[0]);
+	}
 
 	const SColor iconColor = { 1.0f, 1.0f, 1.0f, cmdColors.QueueIconAlpha() };
 
@@ -134,6 +160,9 @@ void CCursorIcons::DrawCursors() const
 	}
 	rb.Submit(GL_TRIANGLES);
 
+	PlatformShaderProfile::ResetActive2DProjMatrix();
+	PlatformShaderProfile::SetActive2DMatrix(CMatrix44f::Identity());
+
 	sh.SetUniform("alphaCtrl", 0.0f, 0.0f, 0.0f, 1.0f); // no test
 	sh.Disable();
 
@@ -142,6 +171,12 @@ void CCursorIcons::DrawCursors() const
 	glPopMatrix();
 	glMatrixMode(GL_MODELVIEW);
 	glPopMatrix();
+
+	glActiveTexture(activeTexPrev);
+	if (!blendPrev) glDisable(GL_BLEND);
+	if (depthTestPrev) { glEnable(GL_DEPTH_TEST); glDepthMask(GL_TRUE); }
+	if (cullFacePrev) glEnable(GL_CULL_FACE);
+	if (scissorTestPrev) glEnable(GL_SCISSOR_TEST);
 }
 
 
