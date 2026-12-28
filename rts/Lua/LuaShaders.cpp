@@ -445,7 +445,7 @@ namespace {
 
 #if defined(__APPLE__)
 		if (versionStr.empty()) {
-			versionStr = "#version 150\n";
+			versionStr = "#version 410 core\n";
 		}
 		auto StripExtension = [](std::string& str, const std::string& ext) {
 			size_t pos = 0;
