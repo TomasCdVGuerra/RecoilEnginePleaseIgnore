@@ -1043,6 +1043,99 @@ static void DrawCoreBatch(const CoreDrawBatch& batch)
 	const uint8_t ca = static_cast<uint8_t>(std::clamp(s_coreColor[3], 0.0f, 1.0f) * 255.0f);
 	const SColor activeColor(cr, cg, cb, ca);
 
+	const GLuint activeProg = LuaShaders::GetActiveProgramID();
+	if (activeProg != 0) {
+		if (glGenVertexArrays == nullptr || glBindVertexArray == nullptr ||
+			glGenBuffers == nullptr || glBindBuffer == nullptr ||
+			glBufferData == nullptr || glDrawArrays == nullptr ||
+			glEnableVertexAttribArray == nullptr || glVertexAttribPointer == nullptr ||
+			glGetIntegerv == nullptr)
+			return;
+
+		if (batch.hasTexture) {
+			if (batch.texturedVerts.empty())
+				return;
+		} else {
+			if (batch.untexturedVerts.empty())
+				return;
+		}
+
+		GLint prevVAO = 0;
+		GLint prevVBO = 0;
+		glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVAO);
+		glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevVBO);
+
+		if (glGetUniformLocation != nullptr && glUniformMatrix4fv != nullptr) {
+			const GLint locMVP = glGetUniformLocation(activeProg, "recoil_ModelViewProjectionMatrix");
+			if (locMVP >= 0) {
+				const CMatrix44f mvp = PlatformShaderProfile::ComputeCoreMvpMatrix(true);
+				glUniformMatrix4fv(locMVP, 1, GL_FALSE, &mvp.m[0]);
+			}
+		}
+
+		if (batch.hasTexture) {
+			static GLuint s_customVao2DTC = 0;
+			static GLuint s_customVbo2DTC = 0;
+			if (s_customVao2DTC == 0) {
+				glGenVertexArrays(1, &s_customVao2DTC);
+				glGenBuffers(1, &s_customVbo2DTC);
+				glBindVertexArray(s_customVao2DTC);
+				glBindBuffer(GL_ARRAY_BUFFER, s_customVbo2DTC);
+				glEnableVertexAttribArray(0);
+				glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(VA_TYPE_2DTC), VA_TYPE_OFFSET(VA_TYPE_2DTC, x));
+				glEnableVertexAttribArray(4);
+				glVertexAttribPointer(4, 2, GL_FLOAT, GL_FALSE, sizeof(VA_TYPE_2DTC), VA_TYPE_OFFSET(VA_TYPE_2DTC, s));
+				glEnableVertexAttribArray(15);
+				glVertexAttribPointer(15, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(VA_TYPE_2DTC), VA_TYPE_OFFSET(VA_TYPE_2DTC, c));
+			} else {
+				glBindVertexArray(s_customVao2DTC);
+				glBindBuffer(GL_ARRAY_BUFFER, s_customVbo2DTC);
+			}
+
+			const VA_TYPE_2DTC* vertPtr = batch.texturedVerts.data();
+			std::vector<VA_TYPE_2DTC> tinted;
+			if (!batch.hasExplicitColor) {
+				tinted = batch.texturedVerts;
+				for (auto& v : tinted)
+					v.c = activeColor;
+				vertPtr = tinted.data();
+			}
+			glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(batch.texturedVerts.size() * sizeof(VA_TYPE_2DTC)), vertPtr, GL_STREAM_DRAW);
+			glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(batch.texturedVerts.size()));
+		} else {
+			static GLuint s_customVao2DC = 0;
+			static GLuint s_customVbo2DC = 0;
+			if (s_customVao2DC == 0) {
+				glGenVertexArrays(1, &s_customVao2DC);
+				glGenBuffers(1, &s_customVbo2DC);
+				glBindVertexArray(s_customVao2DC);
+				glBindBuffer(GL_ARRAY_BUFFER, s_customVbo2DC);
+				glEnableVertexAttribArray(0);
+				glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(VA_TYPE_2DC), VA_TYPE_OFFSET(VA_TYPE_2DC, x));
+				glEnableVertexAttribArray(15);
+				glVertexAttribPointer(15, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(VA_TYPE_2DC), VA_TYPE_OFFSET(VA_TYPE_2DC, c));
+			} else {
+				glBindVertexArray(s_customVao2DC);
+				glBindBuffer(GL_ARRAY_BUFFER, s_customVbo2DC);
+			}
+
+			const VA_TYPE_2DC* vertPtr = batch.untexturedVerts.data();
+			std::vector<VA_TYPE_2DC> tinted;
+			if (!batch.hasExplicitColor) {
+				tinted = batch.untexturedVerts;
+				for (auto& v : tinted)
+					v.c = activeColor;
+				vertPtr = tinted.data();
+			}
+			glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(batch.untexturedVerts.size() * sizeof(VA_TYPE_2DC)), vertPtr, GL_STREAM_DRAW);
+			glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(batch.untexturedVerts.size()));
+		}
+
+		glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prevVBO));
+		glBindVertexArray(static_cast<GLuint>(prevVAO));
+		return;
+	}
+
 	if (batch.hasTexture) {
 		if (batch.texturedVerts.empty())
 			return;

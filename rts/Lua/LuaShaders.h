@@ -31,6 +31,7 @@ class LuaShaders {
 		GLuint GetProgramName(uint32_t progIdx) const;
 		const Program* GetProgram(uint32_t progIdx) const;
 		      Program* GetProgram(uint32_t progIdx);
+		static GLuint GetActiveProgramID() { return (activeProgram != nullptr) ? activeProgram->id : 0; }
 	private:
 		struct Object {
 			Object(GLuint _id, GLenum _type) : id(_id), type(_type) {}
