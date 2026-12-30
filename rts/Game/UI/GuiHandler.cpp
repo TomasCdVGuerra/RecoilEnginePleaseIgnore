@@ -3662,18 +3662,59 @@ void CGuiHandler::DrawMapStuff(bool onMiniMap)
 						if (!onMiniMap) {
 							DrawArea(innerPos, radius, color);
 						} else {
-							glColor4f(color[0], color[1], color[2], 0.5f);
-							glBegin(GL_TRIANGLE_FAN);
+#if defined(__APPLE__)
+							if (PlatformShaderProfile::RequiresCoreShaderHeader()) {
+								const bool prevCustomProj = PlatformShaderProfile::HasCustom2DProjMatrix();
+								const CMatrix44f prevProj = PlatformShaderProfile::GetActive2DProjMatrix();
+								const CMatrix44f prevMV = PlatformShaderProfile::GetActive2DMatrix();
 
-							constexpr int divs = 256;
-							for (int i = 0; i <= divs; ++i) {
-								const float radians = math::TWOPI * (float)i / (float)divs;
-								float3 p(innerPos.x, 0.0f, innerPos.z);
-								p.x += (fastmath::sin(radians) * radius);
-								p.z += (fastmath::cos(radians) * radius);
-								glVertexf3(p);
+								PlatformShaderProfile::SetActive2DProjMatrix(CoreMatrixTracker::GetProjectionMatrix());
+								PlatformShaderProfile::SetActive2DMatrix(CoreMatrixTracker::GetModelViewMatrix());
+
+								auto& rb = RenderBuffer::GetTypedRenderBuffer<VA_TYPE_0>();
+								rb.AssertSubmission();
+
+								constexpr int divs = 64;
+								const float3 center(innerPos.x, 0.0f, innerPos.z);
+								for (int i = 0; i < divs; ++i) {
+									const float rad0 = math::TWOPI * static_cast<float>(i) / static_cast<float>(divs);
+									const float rad1 = math::TWOPI * static_cast<float>(i + 1) / static_cast<float>(divs);
+									const float3 p0(center.x + fastmath::sin(rad0) * radius, 0.0f, center.z + fastmath::cos(rad0) * radius);
+									const float3 p1(center.x + fastmath::sin(rad1) * radius, 0.0f, center.z + fastmath::cos(rad1) * radius);
+									rb.AddVertex({ center });
+									rb.AddVertex({ p0 });
+									rb.AddVertex({ p1 });
+								}
+
+								auto& sh = rb.GetShader();
+								sh.Enable();
+								sh.SetUniform("ucolor", color[0], color[1], color[2], 0.5f);
+								rb.DrawArrays(GL_TRIANGLES);
+								sh.SetUniform("ucolor", 1.0f, 1.0f, 1.0f, 1.0f);
+								sh.Disable();
+
+								PlatformShaderProfile::SetActive2DMatrix(prevMV);
+								if (prevCustomProj) {
+									PlatformShaderProfile::SetActive2DProjMatrix(prevProj);
+								} else {
+									PlatformShaderProfile::ResetActive2DProjMatrix();
+								}
+							} else
+#endif
+							{
+								glColor4f(color[0], color[1], color[2], 0.5f);
+								glBegin(GL_TRIANGLE_FAN);
+
+								constexpr int divs = 256;
+								for (int i = 0; i <= divs; ++i) {
+									const float radians = math::TWOPI * (float)i / (float)divs;
+									float3 p(innerPos.x, 0.0f, innerPos.z);
+									p.x += (fastmath::sin(radians) * radius);
+									p.z += (fastmath::cos(radians) * radius);
+									glVertexf3(p);
+								}
+								glEnd();
 							}
-							glEnd();
 						}
 					}
 				} break;
@@ -4058,6 +4099,40 @@ void CGuiHandler::DrawArea(float3 pos, float radius, const float* color)
 		return;
 	}
 
+#if defined(__APPLE__)
+	if (PlatformShaderProfile::RequiresCoreShaderHeader()) {
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		glDisable(GL_DEPTH_TEST);
+
+		auto& rb = RenderBuffer::GetTypedRenderBuffer<VA_TYPE_0>();
+		rb.AssertSubmission();
+
+		constexpr int divs = 40;
+		for (int a = 0; a < divs; ++a) {
+			const float ang0 = a * math::TWOPI / static_cast<float>(divs);
+			const float ang1 = (a + 1) * math::TWOPI / static_cast<float>(divs);
+			float3 p0(fastmath::cos(ang0) * radius, 0.0f, fastmath::sin(ang0) * radius);
+			p0 += pos;
+			p0.y = CGround::GetHeightAboveWater(p0.x, p0.z, false);
+			float3 p1(fastmath::cos(ang1) * radius, 0.0f, fastmath::sin(ang1) * radius);
+			p1 += pos;
+			p1.y = CGround::GetHeightAboveWater(p1.x, p1.z, false);
+			rb.AddVertex({ pos });
+			rb.AddVertex({ p0 });
+			rb.AddVertex({ p1 });
+		}
+
+		auto& sh = rb.GetShader();
+		sh.Enable();
+		sh.SetUniform("ucolor", color[0], color[1], color[2], 0.25f);
+		rb.DrawArrays(GL_TRIANGLES);
+		sh.SetUniform("ucolor", 1.0f, 1.0f, 1.0f, 1.0f);
+		sh.Disable();
+		return;
+	}
+#endif
+
 	glDisable(GL_TEXTURE_2D);
 	glEnable(GL_BLEND);
 	glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
@@ -4364,6 +4439,7 @@ struct CylinderData {
 	int divs;
 	float xc, zc, yp, yn;
 	float radius;
+	float r = 1.0f, g = 1.0f, b = 1.0f, a = 0.25f;
 };
 
 
@@ -4372,6 +4448,58 @@ static void DrawCylinderShape(const void* data)
 	RECOIL_DETAILED_TRACY_ZONE;
 	const CylinderData& cyl = *static_cast<const CylinderData*>(data);
 	const float step = math::TWOPI / cyl.divs;
+#if defined(__APPLE__)
+	if (PlatformShaderProfile::RequiresCoreShaderHeader()) {
+		auto& rb = RenderBuffer::GetTypedRenderBuffer<VA_TYPE_0>();
+		rb.AssertSubmission();
+
+		std::vector<float2> ring(cyl.divs);
+		for (int i = 0; i < cyl.divs; ++i) {
+			const float radians = step * static_cast<float>(i);
+			ring[i].x = cyl.xc + (cyl.radius * fastmath::sin(radians));
+			ring[i].y = cyl.zc + (cyl.radius * fastmath::cos(radians));
+		}
+
+		// sides
+		for (int i = 0; i < cyl.divs; ++i) {
+			const int next = (i + 1) % cyl.divs;
+			const float3 top0(ring[i].x, cyl.yp, ring[i].y);
+			const float3 bot0(ring[i].x, cyl.yn, ring[i].y);
+			const float3 top1(ring[next].x, cyl.yp, ring[next].y);
+			const float3 bot1(ring[next].x, cyl.yn, ring[next].y);
+			rb.AddVertex({ top0 });
+			rb.AddVertex({ bot0 });
+			rb.AddVertex({ top1 });
+			rb.AddVertex({ bot0 });
+			rb.AddVertex({ bot1 });
+			rb.AddVertex({ top1 });
+		}
+
+		// top cap (outward +y)
+		const float3 topAnchor(ring[0].x, cyl.yp, ring[0].y);
+		for (int i = 1; i + 1 < cyl.divs; ++i) {
+			rb.AddVertex({ topAnchor });
+			rb.AddVertex({ float3(ring[i].x, cyl.yp, ring[i].y) });
+			rb.AddVertex({ float3(ring[i + 1].x, cyl.yp, ring[i + 1].y) });
+		}
+
+		// bottom cap (outward -y)
+		const float3 botAnchor(ring[0].x, cyl.yn, ring[0].y);
+		for (int i = 1; i + 1 < cyl.divs; ++i) {
+			rb.AddVertex({ botAnchor });
+			rb.AddVertex({ float3(ring[i + 1].x, cyl.yn, ring[i + 1].y) });
+			rb.AddVertex({ float3(ring[i].x, cyl.yn, ring[i].y) });
+		}
+
+		auto& sh = rb.GetShader();
+		sh.Enable();
+		sh.SetUniform("ucolor", cyl.r, cyl.g, cyl.b, cyl.a);
+		rb.DrawArrays(GL_TRIANGLES);
+		sh.SetUniform("ucolor", 1.0f, 1.0f, 1.0f, 1.0f);
+		sh.Disable();
+		return;
+	}
+#endif
 	int i;
 	glBegin(GL_QUAD_STRIP); // the sides
 	for (i = 0; i <= cyl.divs; i++) {
@@ -4412,6 +4540,35 @@ void CGuiHandler::DrawSelectCircle(const float3& pos, float radius,
 	cylData.yn = readMap->GetCurrMinHeight() -   250.0f;
 	cylData.radius = radius;
 	cylData.divs = 128;
+	cylData.r = color[0];
+	cylData.g = color[1];
+	cylData.b = color[2];
+	cylData.a = 0.25f;
+
+#if defined(__APPLE__)
+	if (PlatformShaderProfile::RequiresCoreShaderHeader()) {
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+
+		glDrawVolume(DrawCylinderShape, &cylData);
+
+		// draw the center line
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		glLineWidth(1.0f);
+		const float3 base(pos.x, CGround::GetHeightAboveWater(pos.x, pos.z, false), pos.z);
+		auto& rb = RenderBuffer::GetTypedRenderBuffer<VA_TYPE_0>();
+		rb.AssertSubmission();
+		rb.AddVertex({ base });
+		rb.AddVertex({ base + float3(0.0f, 128.0f, 0.0f) });
+		auto& sh = rb.GetShader();
+		sh.Enable();
+		sh.SetUniform("ucolor", color[0], color[1], color[2], 0.9f);
+		rb.DrawArrays(GL_LINES);
+		sh.SetUniform("ucolor", 1.0f, 1.0f, 1.0f, 1.0f);
+		sh.Disable();
+		return;
+	}
+#endif
 
 	glDisable(GL_TEXTURE_2D);
 	glDisable(GL_FOG);

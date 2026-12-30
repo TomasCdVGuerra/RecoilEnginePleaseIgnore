@@ -59,6 +59,12 @@ void glSurfaceCircle(const float3& center, float radius, const SColor& col, uint
 void glSurfaceCircleLua(const float3& center, float radius, const SColor& col, uint32_t res)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+#if defined(__APPLE__)
+	if (PlatformShaderProfile::RequiresCoreShaderHeader()) {
+		glSurfaceCircle(center, radius, col, res);
+		return;
+	}
+#endif
 	CVertexArray* va = GetVertexArray();
 	va->Initialize();
 
