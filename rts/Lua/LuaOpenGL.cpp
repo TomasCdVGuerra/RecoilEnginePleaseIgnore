@@ -615,10 +615,17 @@ const GLbitfield AttribBits =
 	GL_VIEWPORT_BIT;
 
 
+#if defined(__APPLE__)
+static void ResetCore2DMatrixState();
+#endif
+
 void LuaOpenGL::EnableCommon(DrawMode mode)
 {
 	assert(drawMode == DRAW_NONE);
 	drawMode = mode;
+#if defined(__APPLE__)
+	ResetCore2DMatrixState();
+#endif
 	if (safeMode) {
 		glPushAttrib(AttribBits);
 		ResetGLState();
@@ -635,6 +642,9 @@ void LuaOpenGL::DisableCommon(DrawMode mode)
 	// FIXME  --  not needed by shadow or minimap
 	glLightModeli(GL_LIGHT_MODEL_COLOR_CONTROL, GL_SINGLE_COLOR);
 	drawMode = DRAW_NONE;
+#if defined(__APPLE__)
+	ResetCore2DMatrixState();
+#endif
 	if (safeMode) {
 		glPopAttrib();
 	}
@@ -670,6 +680,9 @@ void LuaOpenGL::DisableDrawGenesis()
 
 void LuaOpenGL::ResetDrawGenesis()
 {
+#if defined(__APPLE__)
+	ResetCore2DMatrixState();
+#endif
 	if (safeMode) {
 		ResetGenesisMatrices();
 		ResetGLState();
@@ -700,6 +713,9 @@ void LuaOpenGL::DisableDrawWorld()
 
 void LuaOpenGL::ResetDrawWorld()
 {
+#if defined(__APPLE__)
+	ResetCore2DMatrixState();
+#endif
 	if (safeMode) {
 		ResetWorldMatrices();
 		ResetGLState();
@@ -730,6 +746,9 @@ void LuaOpenGL::DisableDrawWorldPreUnit()
 
 void LuaOpenGL::ResetDrawWorldPreUnit()
 {
+#if defined(__APPLE__)
+	ResetCore2DMatrixState();
+#endif
 	if (safeMode) {
 		ResetWorldMatrices();
 		ResetGLState();
@@ -769,6 +788,9 @@ void LuaOpenGL::DisableDrawWorldShadow()
 
 void LuaOpenGL::ResetDrawWorldShadow()
 {
+#if defined(__APPLE__)
+	ResetCore2DMatrixState();
+#endif
 	if (safeMode) {
 		ResetWorldShadowMatrices();
 		ResetGLState();
@@ -802,6 +824,9 @@ void LuaOpenGL::DisableDrawWorldReflection()
 
 void LuaOpenGL::ResetDrawWorldReflection()
 {
+#if defined(__APPLE__)
+	ResetCore2DMatrixState();
+#endif
 	if (safeMode) {
 		ResetWorldMatrices();
 		ResetGLState();
@@ -832,6 +857,9 @@ void LuaOpenGL::DisableDrawWorldRefraction()
 
 void LuaOpenGL::ResetDrawWorldRefraction()
 {
+#if defined(__APPLE__)
+	ResetCore2DMatrixState();
+#endif
 	if (safeMode) {
 		ResetWorldMatrices();
 		ResetGLState();
@@ -868,6 +896,9 @@ void LuaOpenGL::DisableDrawScreenCommon()
 
 void LuaOpenGL::ResetDrawScreenCommon()
 {
+#if defined(__APPLE__)
+	ResetCore2DMatrixState();
+#endif
 	glDisable(GL_DEPTH_TEST);
 	glDepthMask(GL_FALSE);
 	if (safeMode) {
@@ -921,6 +952,9 @@ void LuaOpenGL::DisableDrawInMiniMap()
 
 void LuaOpenGL::ResetDrawInMiniMap()
 {
+#if defined(__APPLE__)
+	ResetCore2DMatrixState();
+#endif
 	if (safeMode) {
 		ResetMiniMapMatrices();
 		ResetGLState();
@@ -973,6 +1007,9 @@ void LuaOpenGL::DisableDrawInMiniMapBackground()
 
 void LuaOpenGL::ResetDrawInMiniMapBackground()
 {
+#if defined(__APPLE__)
+	ResetCore2DMatrixState();
+#endif
 	if (safeMode) {
 		ResetMiniMapMatrices();
 		ResetGLState();
@@ -1010,10 +1047,65 @@ struct ImmVertex {
 	SColor color{255, 255, 255, 255};
 };
 
+struct Core2DProjEntry {
+	bool isCustom = false;
+	CMatrix44f mat = CMatrix44f::Identity();
+};
+
 static std::vector<unsigned int> s_recordingStack;
 static std::vector<CMatrix44f> s_matrixStack2D;
+static GLenum s_matrixMode2D = GL_MODELVIEW;
+static std::vector<Core2DProjEntry> s_projStack2D;
+static std::vector<size_t> s_r2tProjStackSizes;
 static std::array<float, 4> s_coreColor = {1.0f, 1.0f, 1.0f, 1.0f};
 static bool s_explicitColorSet = false;
+
+static inline void EnsureCoreMatrixStacksInit()
+{
+	if (s_matrixStack2D.empty())
+		s_matrixStack2D.push_back(CMatrix44f::Identity());
+	if (s_projStack2D.empty())
+		s_projStack2D.push_back(Core2DProjEntry{false, CMatrix44f::Identity()});
+}
+
+static inline void SyncActive2DProjFromStack()
+{
+	if (s_projStack2D.empty() || !s_projStack2D.back().isCustom) {
+		PlatformShaderProfile::ResetActive2DProjMatrix();
+	} else {
+		PlatformShaderProfile::SetActive2DProjMatrix(s_projStack2D.back().mat);
+	}
+}
+
+static inline CMatrix44f& EnsureCustomProjTopForMultiply()
+{
+	EnsureCoreMatrixStacksInit();
+	if (!s_projStack2D.back().isCustom) {
+		s_projStack2D.back().isCustom = true;
+		s_projStack2D.back().mat = (globalRendering != nullptr) ? globalRendering->screenProjMatrix : CMatrix44f::Identity();
+	}
+	return s_projStack2D.back().mat;
+}
+
+static inline GLenum GetEffectiveCoreMatrixMode(lua_State* L)
+{
+	if (L != nullptr && s_r2tProjStackSizes.empty()) {
+		s_matrixMode2D = static_cast<GLenum>(GetLuaContextData(L)->glMatrixTracker.GetMode());
+	}
+	return s_matrixMode2D;
+}
+
+static void ResetCore2DMatrixState()
+{
+	s_matrixMode2D = GL_MODELVIEW;
+	s_matrixStack2D.clear();
+	s_matrixStack2D.push_back(CMatrix44f::Identity());
+	s_projStack2D.clear();
+	s_projStack2D.push_back(Core2DProjEntry{false, CMatrix44f::Identity()});
+	s_r2tProjStackSizes.clear();
+	PlatformShaderProfile::SetActive2DMatrix(CMatrix44f::Identity());
+	PlatformShaderProfile::ResetActive2DProjMatrix();
+}
 
 static inline CMatrix44f GetCurrent2DMatrix()
 {
@@ -1385,10 +1477,7 @@ void LuaOpenGL::SetupScreenMatrices()
 	glLoadMatrixf(&globalRendering->screenViewMatrix.m[0]);
 
 #if defined(__APPLE__)
-	s_matrixStack2D.clear();
-	s_matrixStack2D.push_back(CMatrix44f::Identity());
-	PlatformShaderProfile::SetActive2DMatrix(CMatrix44f::Identity());
-	PlatformShaderProfile::ResetActive2DProjMatrix();
+	ResetCore2DMatrixState();
 	s_texEnabled = false;
 	s_currentBoundTex = 0;
 	s_currentTexCoords[0] = 0.0f;
@@ -1404,7 +1493,7 @@ void LuaOpenGL::RevertScreenMatrices()
 	glMatrixMode(GL_PROJECTION); glLoadIdentity(); gluOrtho2D(0.0f, 1.0f, 0.0f, 1.0f);
 	glMatrixMode(GL_MODELVIEW ); glLoadIdentity();
 #if defined(__APPLE__)
-	PlatformShaderProfile::ResetActive2DProjMatrix();
+	ResetCore2DMatrixState();
 #endif
 }
 
@@ -1469,6 +1558,9 @@ void LuaOpenGL::ResetGenesisMatrices()
 	glMatrixMode(GL_TEXTURE   ); glLoadIdentity();
 	glMatrixMode(GL_PROJECTION); glLoadIdentity();
 	glMatrixMode(GL_MODELVIEW ); glLoadIdentity();
+#if defined(__APPLE__)
+	ResetCore2DMatrixState();
+#endif
 }
 
 
@@ -1477,6 +1569,9 @@ void LuaOpenGL::ResetWorldMatrices()
 	glMatrixMode(GL_TEXTURE   ); glLoadIdentity();
 	glMatrixMode(GL_PROJECTION); glLoadMatrixf(camera->GetProjectionMatrix());
 	glMatrixMode(GL_MODELVIEW ); glLoadMatrixf(camera->GetViewMatrix());
+#if defined(__APPLE__)
+	ResetCore2DMatrixState();
+#endif
 }
 
 void LuaOpenGL::ResetWorldShadowMatrices()
@@ -1484,6 +1579,9 @@ void LuaOpenGL::ResetWorldShadowMatrices()
 	glMatrixMode(GL_TEXTURE   ); glLoadIdentity();
 	glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0.0f, 1.0f, 0.0f, 1.0f, 0.0f, -1.0f);
 	glMatrixMode(GL_MODELVIEW ); glLoadMatrixf(shadowHandler.GetShadowMatrixRaw());
+#if defined(__APPLE__)
+	ResetCore2DMatrixState();
+#endif
 }
 
 
@@ -1505,6 +1603,9 @@ void LuaOpenGL::ResetMiniMapMatrices()
 	glMatrixMode(GL_TEXTURE   ); glLoadIdentity();
 	glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0.0f, 1.0f, 0.0f, 1.0f, 0.0f, -1.0f); minimap->ApplyConstraintsMatrix();
 	glMatrixMode(GL_MODELVIEW ); glLoadIdentity(); glScalef(1.0f / minimap->GetSizeX(), 1.0f / minimap->GetSizeY(), 1.0f);
+#if defined(__APPLE__)
+	ResetCore2DMatrixState();
+#endif
 }
 
 
@@ -5276,13 +5377,22 @@ LuaOpenGL::RenderToTextureScope::RenderToTextureScope(GLint newFBO, int width, i
 	prevScissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
 	if (prevScissorEnabled)
 		glGetIntegerv(GL_SCISSOR_BOX, prevScissor);
+#if defined(__APPLE__)
+	prevMatrixMode = static_cast<GLint>(s_matrixMode2D);
+#else
 	glGetIntegerv(GL_MATRIX_MODE, &prevMatrixMode);
+#endif
 
 	prevCustom2DProj = PlatformShaderProfile::HasCustom2DProjMatrix();
 	prevActive2DProj = PlatformShaderProfile::GetActive2DProjMatrix();
 	PlatformShaderProfile::SetActive2DProjMatrix(CMatrix44f::Identity());
 
 #if defined(__APPLE__)
+	EnsureCoreMatrixStacksInit();
+	s_r2tProjStackSizes.push_back(s_projStack2D.size());
+	s_projStack2D.push_back(Core2DProjEntry{true, CMatrix44f::Identity()});
+	SyncActive2DProjFromStack();
+	s_matrixMode2D = GL_MODELVIEW;
 	prevMatrixStack2DSize = s_matrixStack2D.size();
 	s_matrixStack2D.push_back(CMatrix44f::Identity());
 	PlatformShaderProfile::SetActive2DMatrix(CMatrix44f::Identity());
@@ -5314,6 +5424,14 @@ LuaOpenGL::RenderToTextureScope::~RenderToTextureScope()
 		s_matrixStack2D.pop_back();
 	}
 	PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+	if (!s_r2tProjStackSizes.empty()) {
+		const size_t restoreProjSize = s_r2tProjStackSizes.back();
+		s_r2tProjStackSizes.pop_back();
+		while (s_projStack2D.size() > restoreProjSize) {
+			s_projStack2D.pop_back();
+		}
+	}
+	s_matrixMode2D = static_cast<GLenum>(prevMatrixMode);
 #endif
 
 	if (prevCustom2DProj) {
@@ -6106,15 +6224,20 @@ int LuaOpenGL::Translate(lua_State* L)
 	const float y = luaL_checkfloat(L, 2);
 	const float z = luaL_checkfloat(L, 3);
 #if defined(__APPLE__)
-	if (!s_matrixStack2D.empty()) {
+	const GLenum curMode = GetEffectiveCoreMatrixMode(L);
+	if (curMode == GL_PROJECTION) {
+		EnsureCustomProjTopForMultiply().Translate(x, y, z);
+		SyncActive2DProjFromStack();
+	} else if (curMode == GL_MODELVIEW) {
+		EnsureCoreMatrixStacksInit();
 		s_matrixStack2D.back().Translate(x, y, z);
 		PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
-	}
-	if (!s_recordingStack.empty()) {
-		CoreDListCmd cmd;
-		cmd.type = CoreDListCmd::CMD_TRANSLATE;
-		cmd.transform.x = x; cmd.transform.y = y; cmd.transform.z = z;
-		LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+		if (!s_recordingStack.empty()) {
+			CoreDListCmd cmd;
+			cmd.type = CoreDListCmd::CMD_TRANSLATE;
+			cmd.transform.x = x; cmd.transform.y = y; cmd.transform.z = z;
+			LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+		}
 	}
 #endif
 	glTranslatef(x, y, z);
@@ -6136,15 +6259,20 @@ int LuaOpenGL::Scale(lua_State* L)
 	const float y = luaL_checkfloat(L, 2);
 	const float z = luaL_checkfloat(L, 3);
 #if defined(__APPLE__)
-	if (!s_matrixStack2D.empty()) {
+	const GLenum curMode = GetEffectiveCoreMatrixMode(L);
+	if (curMode == GL_PROJECTION) {
+		EnsureCustomProjTopForMultiply().Scale(x, y, z);
+		SyncActive2DProjFromStack();
+	} else if (curMode == GL_MODELVIEW) {
+		EnsureCoreMatrixStacksInit();
 		s_matrixStack2D.back().Scale(x, y, z);
 		PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
-	}
-	if (!s_recordingStack.empty()) {
-		CoreDListCmd cmd;
-		cmd.type = CoreDListCmd::CMD_SCALE;
-		cmd.transform.x = x; cmd.transform.y = y; cmd.transform.z = z;
-		LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+		if (!s_recordingStack.empty()) {
+			CoreDListCmd cmd;
+			cmd.type = CoreDListCmd::CMD_SCALE;
+			cmd.transform.x = x; cmd.transform.y = y; cmd.transform.z = z;
+			LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+		}
 	}
 #endif
 	glScalef(x, y, z);
@@ -6168,7 +6296,17 @@ int LuaOpenGL::Rotate(lua_State* L)
 	const float y = luaL_checkfloat(L, 3);
 	const float z = luaL_checkfloat(L, 4);
 #if defined(__APPLE__)
-	if (!s_matrixStack2D.empty()) {
+	const GLenum curMode = GetEffectiveCoreMatrixMode(L);
+	if (curMode == GL_PROJECTION) {
+		float3 axis(x, y, z);
+		if (axis.SqLength() > 0.0f)
+			axis.Normalize();
+		else
+			axis = float3(0.0f, 0.0f, 1.0f);
+		EnsureCustomProjTopForMultiply().Rotate(r * RECOIL_DEG_TO_RAD, axis);
+		SyncActive2DProjFromStack();
+	} else if (curMode == GL_MODELVIEW) {
+		EnsureCoreMatrixStacksInit();
 		float3 axis(x, y, z);
 		if (axis.SqLength() > 0.0f)
 			axis.Normalize();
@@ -6176,12 +6314,12 @@ int LuaOpenGL::Rotate(lua_State* L)
 			axis = float3(0.0f, 0.0f, 1.0f);
 		s_matrixStack2D.back().Rotate(r * RECOIL_DEG_TO_RAD, axis);
 		PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
-	}
-	if (!s_recordingStack.empty()) {
-		CoreDListCmd cmd;
-		cmd.type = CoreDListCmd::CMD_ROTATE;
-		cmd.transform.angle = r; cmd.transform.x = x; cmd.transform.y = y; cmd.transform.z = z;
-		LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+		if (!s_recordingStack.empty()) {
+			CoreDListCmd cmd;
+			cmd.type = CoreDListCmd::CMD_ROTATE;
+			cmd.transform.angle = r; cmd.transform.x = x; cmd.transform.y = y; cmd.transform.z = z;
+			LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+		}
 	}
 #endif
 	glRotatef(r, x, y, z);
@@ -6212,8 +6350,17 @@ int LuaOpenGL::Ortho(lua_State* L)
 #if defined(__APPLE__)
 	if (globalRenderingInfo.glContextIsCore) {
 		const float clipControl = (globalRendering != nullptr) ? (globalRendering->supportClipSpaceControl * 1.0f) : 0.0f;
-		CMatrix44f orthoProj = CMatrix44f::ClipOrthoProj(left, right, bottom, top, _near, _far, clipControl);
-		PlatformShaderProfile::SetActive2DProjMatrix(orthoProj);
+		const CMatrix44f orthoProj = CMatrix44f::ClipOrthoProj(left, right, bottom, top, _near, _far, clipControl);
+		const GLenum curMode = GetEffectiveCoreMatrixMode(L);
+		if (curMode == GL_PROJECTION) {
+			CMatrix44f& projTop = EnsureCustomProjTopForMultiply();
+			projTop = projTop * orthoProj;
+			SyncActive2DProjFromStack();
+		} else if (curMode == GL_MODELVIEW) {
+			EnsureCoreMatrixStacksInit();
+			s_matrixStack2D.back() = s_matrixStack2D.back() * orthoProj;
+			PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+		}
 	}
 #endif
 	return 0;
@@ -6414,6 +6561,9 @@ int LuaOpenGL::MatrixMode(lua_State* L)
 	GLenum mode = (GLenum)luaL_checkint(L, 1);
 	if (!GetLuaContextData(L)->glMatrixTracker.SetMatrixMode(mode))
 		luaL_error(L, "Incorrect value to gl.MatrixMode");
+#if defined(__APPLE__)
+	s_matrixMode2D = mode;
+#endif
 	glMatrixMode(mode);
 	return 0;
 }
@@ -6432,14 +6582,20 @@ int LuaOpenGL::LoadIdentity(lua_State* L)
 		luaL_error(L, "gl.LoadIdentity takes no arguments");
 	}
 #if defined(__APPLE__)
-	if (!s_matrixStack2D.empty()) {
+	const GLenum curMode = GetEffectiveCoreMatrixMode(L);
+	if (curMode == GL_PROJECTION) {
+		EnsureCoreMatrixStacksInit();
+		s_projStack2D.back() = Core2DProjEntry{true, CMatrix44f::Identity()};
+		SyncActive2DProjFromStack();
+	} else if (curMode == GL_MODELVIEW) {
+		EnsureCoreMatrixStacksInit();
 		s_matrixStack2D.back().LoadIdentity();
 		PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
-	}
-	if (!s_recordingStack.empty()) {
-		CoreDListCmd cmd;
-		cmd.type = CoreDListCmd::CMD_LOAD_IDENTITY;
-		LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+		if (!s_recordingStack.empty()) {
+			CoreDListCmd cmd;
+			cmd.type = CoreDListCmd::CMD_LOAD_IDENTITY;
+			LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+		}
 	}
 #endif
 	glLoadIdentity();
@@ -6505,7 +6661,13 @@ int LuaOpenGL::LoadMatrix(lua_State* L)
 		const CMatrix44f* matptr = LuaOpenGLUtils::GetNamedMatrix(lua_tostring(L, 1));
 		if (matptr != NULL) {
 #if defined(__APPLE__)
-			if (!s_matrixStack2D.empty()) {
+			const GLenum curMode = GetEffectiveCoreMatrixMode(L);
+			if (curMode == GL_PROJECTION) {
+				EnsureCoreMatrixStacksInit();
+				s_projStack2D.back() = Core2DProjEntry{true, *matptr};
+				SyncActive2DProjFromStack();
+			} else if (curMode == GL_MODELVIEW) {
+				EnsureCoreMatrixStacksInit();
 				s_matrixStack2D.back() = *matptr;
 				PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
 			}
@@ -6528,9 +6690,15 @@ int LuaOpenGL::LoadMatrix(lua_State* L)
 			}
 		}
 #if defined(__APPLE__)
-		if (!s_matrixStack2D.empty()) {
-			CMatrix44f mat;
-			std::copy(matrix, matrix + 16, &mat[0]);
+		CMatrix44f mat;
+		std::copy(matrix, matrix + 16, &mat[0]);
+		const GLenum curMode = GetEffectiveCoreMatrixMode(L);
+		if (curMode == GL_PROJECTION) {
+			EnsureCoreMatrixStacksInit();
+			s_projStack2D.back() = Core2DProjEntry{true, mat};
+			SyncActive2DProjFromStack();
+		} else if (curMode == GL_MODELVIEW) {
+			EnsureCoreMatrixStacksInit();
 			s_matrixStack2D.back() = mat;
 			PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
 		}
@@ -6578,7 +6746,12 @@ int LuaOpenGL::MultMatrix(lua_State* L)
 		const CMatrix44f* matptr = LuaOpenGLUtils::GetNamedMatrix(lua_tostring(L, 1));
 		if (matptr != NULL) {
 #if defined(__APPLE__)
-			if (!s_matrixStack2D.empty()) {
+			const GLenum curMode = GetEffectiveCoreMatrixMode(L);
+			if (curMode == GL_PROJECTION) {
+				EnsureCustomProjTopForMultiply() *= *matptr;
+				SyncActive2DProjFromStack();
+			} else if (curMode == GL_MODELVIEW) {
+				EnsureCoreMatrixStacksInit();
 				s_matrixStack2D.back() *= *matptr;
 				PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
 			}
@@ -6601,9 +6774,14 @@ int LuaOpenGL::MultMatrix(lua_State* L)
 			}
 		}
 #if defined(__APPLE__)
-		if (!s_matrixStack2D.empty()) {
-			CMatrix44f mat;
-			std::copy(matrix, matrix + 16, &mat[0]);
+		CMatrix44f mat;
+		std::copy(matrix, matrix + 16, &mat[0]);
+		const GLenum curMode = GetEffectiveCoreMatrixMode(L);
+		if (curMode == GL_PROJECTION) {
+			EnsureCustomProjTopForMultiply() *= mat;
+			SyncActive2DProjFromStack();
+		} else if (curMode == GL_MODELVIEW) {
+			EnsureCoreMatrixStacksInit();
 			s_matrixStack2D.back() *= mat;
 			PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
 		}
@@ -6630,12 +6808,20 @@ int LuaOpenGL::PushMatrix(lua_State* L)
 	if (!GetLuaContextData(L)->glMatrixTracker.PushMatrix())
 		luaL_error(L, "Matrix stack overflow");
 #if defined(__APPLE__)
-	s_matrixStack2D.push_back(GetCurrent2DMatrix());
-	PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
-	if (!s_recordingStack.empty()) {
-		CoreDListCmd cmd;
-		cmd.type = CoreDListCmd::CMD_PUSH_MATRIX;
-		LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+	const GLenum curMode = GetEffectiveCoreMatrixMode(L);
+	if (curMode == GL_PROJECTION) {
+		EnsureCoreMatrixStacksInit();
+		s_projStack2D.push_back(s_projStack2D.back());
+		SyncActive2DProjFromStack();
+	} else if (curMode == GL_MODELVIEW) {
+		EnsureCoreMatrixStacksInit();
+		s_matrixStack2D.push_back(GetCurrent2DMatrix());
+		PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+		if (!s_recordingStack.empty()) {
+			CoreDListCmd cmd;
+			cmd.type = CoreDListCmd::CMD_PUSH_MATRIX;
+			LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+		}
 	}
 #endif
 	glPushMatrix();
@@ -6660,13 +6846,20 @@ int LuaOpenGL::PopMatrix(lua_State* L)
 	if (!GetLuaContextData(L)->glMatrixTracker.PopMatrix())
 		luaL_error(L, "Matrix stack underflow");
 #if defined(__APPLE__)
-	if (s_matrixStack2D.size() > 1)
-		s_matrixStack2D.pop_back();
-	PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
-	if (!s_recordingStack.empty()) {
-		CoreDListCmd cmd;
-		cmd.type = CoreDListCmd::CMD_POP_MATRIX;
-		LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+	const GLenum curMode = GetEffectiveCoreMatrixMode(L);
+	if (curMode == GL_PROJECTION) {
+		if (s_projStack2D.size() > 1)
+			s_projStack2D.pop_back();
+		SyncActive2DProjFromStack();
+	} else if (curMode == GL_MODELVIEW) {
+		if (s_matrixStack2D.size() > 1)
+			s_matrixStack2D.pop_back();
+		PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+		if (!s_recordingStack.empty()) {
+			CoreDListCmd cmd;
+			cmd.type = CoreDListCmd::CMD_POP_MATRIX;
+			LuaCoreDisplayLists::AddCommand(s_recordingStack.back(), std::move(cmd));
+		}
 	}
 #endif
 	glPopMatrix();
@@ -6701,10 +6894,34 @@ int LuaOpenGL::PushPopMatrix(lua_State* L)
 		luaL_error(L, "Incorrect arguments to gl.PushPopMatrix()");
 	}
 
+#if defined(__APPLE__)
+	const GLenum prevMode = GetEffectiveCoreMatrixMode(L);
+	EnsureCoreMatrixStacksInit();
+#endif
+
 	if (arg == 1) {
+#if defined(__APPLE__)
+		if (prevMode == GL_PROJECTION) {
+			s_projStack2D.push_back(s_projStack2D.back());
+			SyncActive2DProjFromStack();
+		} else if (prevMode == GL_MODELVIEW) {
+			s_matrixStack2D.push_back(GetCurrent2DMatrix());
+			PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+		}
+#endif
 		glPushMatrix();
 	} else {
 		for (int i = 0; i < (int)matModes.size(); i++) {
+#if defined(__APPLE__)
+			s_matrixMode2D = matModes[i];
+			if (matModes[i] == GL_PROJECTION) {
+				s_projStack2D.push_back(s_projStack2D.back());
+				SyncActive2DProjFromStack();
+			} else if (matModes[i] == GL_MODELVIEW) {
+				s_matrixStack2D.push_back(GetCurrent2DMatrix());
+				PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+			}
+#endif
 			glMatrixMode(matModes[i]);
 			glPushMatrix();
 		}
@@ -6714,12 +6931,38 @@ int LuaOpenGL::PushPopMatrix(lua_State* L)
 	const int error = lua_pcall(L, (args - arg), 0, 0);
 
 	if (arg == 1) {
+#if defined(__APPLE__)
+		if (prevMode == GL_PROJECTION) {
+			if (s_projStack2D.size() > 1)
+				s_projStack2D.pop_back();
+			SyncActive2DProjFromStack();
+		} else if (prevMode == GL_MODELVIEW) {
+			if (s_matrixStack2D.size() > 1)
+				s_matrixStack2D.pop_back();
+			PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+		}
+		s_matrixMode2D = prevMode;
+#endif
 		glPopMatrix();
 	} else {
 		for (int i = 0; i < (int)matModes.size(); i++) {
+#if defined(__APPLE__)
+			if (matModes[i] == GL_PROJECTION) {
+				if (s_projStack2D.size() > 1)
+					s_projStack2D.pop_back();
+			} else if (matModes[i] == GL_MODELVIEW) {
+				if (s_matrixStack2D.size() > 1)
+					s_matrixStack2D.pop_back();
+			}
+			s_matrixMode2D = matModes[i];
+#endif
 			glMatrixMode(matModes[i]);
 			glPopMatrix();
 		}
+#if defined(__APPLE__)
+		PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+		SyncActive2DProjFromStack();
+#endif
 	}
 
 	if (error != 0) {
@@ -7207,6 +7450,9 @@ int LuaOpenGL::CreateList(lua_State* L)
 		SetDrawingEnabled(L, true);
 
 		// Isolate 2D matrix stack and color during display list recording
+		EnsureCoreMatrixStacksInit();
+		const GLenum preListMode = GetEffectiveCoreMatrixMode(L);
+		const size_t preListProjStackSize = s_projStack2D.size();
 		const size_t preListStackSize = s_matrixStack2D.size();
 		s_matrixStack2D.push_back(CMatrix44f::Identity());
 		PlatformShaderProfile::SetActive2DMatrix(CMatrix44f::Identity());
@@ -7226,6 +7472,11 @@ int LuaOpenGL::CreateList(lua_State* L)
 			s_matrixStack2D.pop_back();
 		}
 		PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
+		while (s_projStack2D.size() > preListProjStackSize) {
+			s_projStack2D.pop_back();
+		}
+		s_matrixMode2D = preListMode;
+		SyncActive2DProjFromStack();
 
 		s_recordingStack.pop_back();
 		LuaCoreDisplayLists::SetActiveRecordingId(s_recordingStack.empty() ? 0 : s_recordingStack.back());

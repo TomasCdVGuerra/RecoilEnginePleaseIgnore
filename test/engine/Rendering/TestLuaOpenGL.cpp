@@ -1139,3 +1139,153 @@ TEST_CASE_METHOD(LuaOpenGLFixture, "Display List Font Recording: Font batches ca
 
 	LuaCoreDisplayLists::DeleteList(listId);
 }
+
+TEST_CASE_METHOD(LuaOpenGLFixture, "Core Profile 2D Projection: GL_PROJECTION shadow stack push/ortho/pop and underflow guard", "[LuaOpenGL][CoreProfileProjection]")
+{
+	// Harness limitation: testLuaOpenGL (test/CMakeLists.txt:691-709) does not compile
+	// or link rts/Lua/LuaOpenGL.cpp or Lua. This test exercises the mirrored
+	// Core2DProjEntry / s_projStack2D / s_matrixMode2D logic against production
+	// PlatformShaderProfile (RenderBuffers.h) and CMatrix44f::ClipOrthoProj.
+	struct Core2DProjEntry {
+		bool isCustom = false;
+		CMatrix44f mat = CMatrix44f::Identity();
+	};
+
+	struct MirroredCoreMatrixState {
+		GLenum mode = GL_MODELVIEW;
+		std::vector<CMatrix44f> mvStack = {CMatrix44f::Identity()};
+		std::vector<Core2DProjEntry> projStack = {Core2DProjEntry{false, CMatrix44f::Identity()}};
+
+		void SyncProj()
+		{
+			if (projStack.empty() || !projStack.back().isCustom) {
+				PlatformShaderProfile::ResetActive2DProjMatrix();
+			} else {
+				PlatformShaderProfile::SetActive2DProjMatrix(projStack.back().mat);
+			}
+		}
+
+		void MatrixMode(GLenum m) { mode = m; }
+
+		void PushMatrix()
+		{
+			if (mode == GL_PROJECTION) {
+				projStack.push_back(projStack.back());
+				SyncProj();
+			} else if (mode == GL_MODELVIEW) {
+				mvStack.push_back(mvStack.back());
+				PlatformShaderProfile::SetActive2DMatrix(mvStack.back());
+			}
+		}
+
+		void PopMatrix()
+		{
+			if (mode == GL_PROJECTION) {
+				if (projStack.size() > 1)
+					projStack.pop_back();
+				SyncProj();
+			} else if (mode == GL_MODELVIEW) {
+				if (mvStack.size() > 1)
+					mvStack.pop_back();
+				PlatformShaderProfile::SetActive2DMatrix(mvStack.back());
+			}
+		}
+
+		void LoadIdentity()
+		{
+			if (mode == GL_PROJECTION) {
+				projStack.back() = Core2DProjEntry{true, CMatrix44f::Identity()};
+				SyncProj();
+			} else if (mode == GL_MODELVIEW) {
+				mvStack.back().LoadIdentity();
+				PlatformShaderProfile::SetActive2DMatrix(mvStack.back());
+			}
+		}
+
+		void Ortho(float l, float r, float b, float t, float n, float f)
+		{
+			const CMatrix44f orthoProj = CMatrix44f::ClipOrthoProj(l, r, b, t, n, f, 0.0f);
+			if (mode == GL_PROJECTION) {
+				if (!projStack.back().isCustom) {
+					projStack.back().isCustom = true;
+					projStack.back().mat = globalRendering->screenProjMatrix;
+				}
+				projStack.back().mat = projStack.back().mat * orthoProj;
+				SyncProj();
+			} else if (mode == GL_MODELVIEW) {
+				mvStack.back() = mvStack.back() * orthoProj;
+				PlatformShaderProfile::SetActive2DMatrix(mvStack.back());
+			}
+		}
+	};
+
+	globalRendering->viewSizeX = 3022;
+	globalRendering->viewSizeY = 1830;
+	globalRendering->screenProjMatrix = CMatrix44f::ClipOrthoProj(0.0f, 3022.0f, 0.0f, 1830.0f, -1.0f, 1.0f, 0.0f);
+	globalRendering->screenViewMatrix = CMatrix44f::Identity();
+	PlatformShaderProfile::SetActive2DMatrix(CMatrix44f::Identity());
+	PlatformShaderProfile::ResetActive2DProjMatrix();
+
+	MirroredCoreMatrixState state;
+	REQUIRE_FALSE(PlatformShaderProfile::HasCustom2DProjMatrix());
+	REQUIRE(state.projStack.size() == 1);
+	REQUIRE(state.mvStack.size() == 1);
+
+	// 1. gui_pip.lua sequence: push GL_PROJECTION, load identity, apply minimap ortho, pop
+	state.MatrixMode(GL_PROJECTION);
+	state.PushMatrix();
+	REQUIRE(state.projStack.size() == 2);
+	REQUIRE(state.mvStack.size() == 1); // MODELVIEW untouched
+
+	state.LoadIdentity();
+	state.Ortho(0.0f, 613.5f, 0.0f, 451.8f, -1.0f, 1.0f);
+	REQUIRE(PlatformShaderProfile::HasCustom2DProjMatrix());
+
+	const CMatrix44f pipMvp = PlatformShaderProfile::ComputeCoreMvpMatrix(true);
+	const float4 pipBL = TransformPoint(pipMvp, 0.0f, 0.0f, 0.0f);
+	const float4 pipTR = TransformPoint(pipMvp, 613.5f, 451.8f, 0.0f);
+	REQUIRE(pipBL.x == Catch::Approx(-1.0f));
+	REQUIRE(pipBL.y == Catch::Approx(-1.0f));
+	REQUIRE(pipTR.x == Catch::Approx(1.0f));
+	REQUIRE(pipTR.y == Catch::Approx(1.0f));
+
+	state.PopMatrix();
+	state.MatrixMode(GL_MODELVIEW);
+	REQUIRE(state.projStack.size() == 1);
+	REQUIRE_FALSE(PlatformShaderProfile::HasCustom2DProjMatrix());
+
+	const CMatrix44f restoredMvp = PlatformShaderProfile::ComputeCoreMvpMatrix(true);
+	const float4 restoredBL = TransformPoint(restoredMvp, 0.0f, 0.0f, 0.0f);
+	const float4 restoredTR = TransformPoint(restoredMvp, 3022.0f, 1830.0f, 0.0f);
+	REQUIRE(restoredBL.x == Catch::Approx(-1.0f));
+	REQUIRE(restoredBL.y == Catch::Approx(-1.0f));
+	REQUIRE(restoredTR.x == Catch::Approx(1.0f));
+	REQUIRE(restoredTR.y == Catch::Approx(1.0f));
+
+	// 2. Nested custom projections: outer custom ortho restored after inner push/pop
+	state.MatrixMode(GL_PROJECTION);
+	state.LoadIdentity();
+	state.Ortho(0.0f, 800.0f, 0.0f, 600.0f, -1.0f, 1.0f);
+	state.PushMatrix();
+	state.LoadIdentity();
+	state.Ortho(0.0f, 200.0f, 0.0f, 100.0f, -1.0f, 1.0f);
+	state.PopMatrix();
+	REQUIRE(PlatformShaderProfile::HasCustom2DProjMatrix());
+	const CMatrix44f outerMvp = PlatformShaderProfile::ComputeCoreMvpMatrix(true);
+	const float4 outerTR = TransformPoint(outerMvp, 800.0f, 600.0f, 0.0f);
+	REQUIRE(outerTR.x == Catch::Approx(1.0f));
+	REQUIRE(outerTR.y == Catch::Approx(1.0f));
+
+	// 3. Pop underflow guard on GL_PROJECTION preserves base entry without crashing
+	state.PopMatrix();
+	REQUIRE(state.projStack.size() == 1);
+	REQUIRE(PlatformShaderProfile::HasCustom2DProjMatrix());
+	const CMatrix44f afterUnderflowMvp = PlatformShaderProfile::ComputeCoreMvpMatrix(true);
+	const float4 afterUnderflowTR = TransformPoint(afterUnderflowMvp, 800.0f, 600.0f, 0.0f);
+	REQUIRE(afterUnderflowTR.x == Catch::Approx(1.0f));
+	REQUIRE(afterUnderflowTR.y == Catch::Approx(1.0f));
+
+	// Reset shared PlatformShaderProfile state
+	PlatformShaderProfile::ResetActive2DProjMatrix();
+	PlatformShaderProfile::SetActive2DMatrix(CMatrix44f::Identity());
+}
