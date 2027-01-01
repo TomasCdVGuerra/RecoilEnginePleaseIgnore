@@ -1290,7 +1290,6 @@ static void ExecuteCoreDisplayList(const CoreDisplayList& dlist)
 	glDisable(GL_DEPTH_TEST);
 	glDepthMask(GL_FALSE);
 
-	const size_t initialMatrixStackSize = s_matrixStack2D.size();
 	for (const auto& cmd : dlist.commands) {
 		switch (cmd.type) {
 			case CoreDListCmd::CMD_BIND_TEXTURE:
@@ -1352,9 +1351,6 @@ static void ExecuteCoreDisplayList(const CoreDisplayList& dlist)
 				CglShaderFontRenderer::DrawFontBatch(cmd.fontBatch, GetCurrent2DMatrix());
 				break;
 		}
-	}
-	while (s_matrixStack2D.size() > initialMatrixStackSize) {
-		s_matrixStack2D.pop_back();
 	}
 	PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
 }
@@ -7437,10 +7433,6 @@ int LuaOpenGL::CreateList(lua_State* L)
 		// Fallback for OpenGL Core Profile where display lists are unsupported
 		list = LuaCoreDisplayLists::AllocListId();
 
-		SMatrixStateData matData;
-		CLuaDisplayLists& displayLists = CLuaHandle::GetActiveDisplayLists(L);
-		const unsigned int index = displayLists.NewDList(list, matData);
-
 		// Record synchronously into custom display list
 		s_recordingStack.push_back(list);
 		LuaCoreDisplayLists::SetActiveRecordingId(list);
@@ -7449,32 +7441,38 @@ int LuaOpenGL::CreateList(lua_State* L)
 		const bool origDrawingEnabled = IsDrawingEnabled(L);
 		SetDrawingEnabled(L, true);
 
-		// Isolate 2D matrix stack and color during display list recording
+		// Isolate 2D matrix/projection stacks, tracker state, and color during display list recording
 		EnsureCoreMatrixStacksInit();
 		const GLenum preListMode = GetEffectiveCoreMatrixMode(L);
-		const size_t preListProjStackSize = s_projStack2D.size();
-		const size_t preListStackSize = s_matrixStack2D.size();
+		std::vector<CMatrix44f> savedMatrixStack2D;
+		savedMatrixStack2D.swap(s_matrixStack2D);
 		s_matrixStack2D.push_back(CMatrix44f::Identity());
 		PlatformShaderProfile::SetActive2DMatrix(CMatrix44f::Identity());
+
+		std::vector<Core2DProjEntry> savedProjStack2D;
+		savedProjStack2D.swap(s_projStack2D);
+		s_projStack2D.push_back(Core2DProjEntry{false, CMatrix44f::Identity()});
 
 		const auto prevCoreColor = s_coreColor;
 		const bool prevExplicitColor = s_explicitColorSet;
 		s_coreColor = {1.0f, 1.0f, 1.0f, 1.0f};
 		s_explicitColorSet = false;
 
+		const bool prevTrackerListMode = GetLuaContextData(L)->glMatrixTracker.listMode;
+		SMatrixStateData prevMSD = GetLuaContextData(L)->glMatrixTracker.PushMatrixState(true);
+
 		// Execute function immediately so all closures/upvalues evaluate in context
 		const int error = lua_pcall(L, (args - 1), 0, 0);
+
+		SMatrixStateData matData = GetLuaContextData(L)->glMatrixTracker.GetMatrixState();
+		GetLuaContextData(L)->glMatrixTracker.PopMatrixState(prevMSD, prevTrackerListMode);
 
 		s_coreColor = prevCoreColor;
 		s_explicitColorSet = prevExplicitColor;
 
-		while (s_matrixStack2D.size() > preListStackSize) {
-			s_matrixStack2D.pop_back();
-		}
+		s_matrixStack2D.swap(savedMatrixStack2D);
 		PlatformShaderProfile::SetActive2DMatrix(GetCurrent2DMatrix());
-		while (s_projStack2D.size() > preListProjStackSize) {
-			s_projStack2D.pop_back();
-		}
+		s_projStack2D.swap(savedProjStack2D);
 		s_matrixMode2D = preListMode;
 		SyncActive2DProjFromStack();
 
@@ -7486,11 +7484,12 @@ int LuaOpenGL::CreateList(lua_State* L)
 			LOG_L(L_WARNING, "gl.CreateList (emulated): error(%i) = %s",
 					error, lua_tostring(L, -1));
 			LuaCoreDisplayLists::DeleteList(list);
-			displayLists.FreeDList(index);
 			lua_pushnumber(L, 0);
 			return 1;
 		}
 
+		CLuaDisplayLists& displayLists = CLuaHandle::GetActiveDisplayLists(L);
+		const unsigned int index = displayLists.NewDList(list, matData);
 		lua_pushnumber(L, index);
 		return 1;
 #endif
@@ -7541,6 +7540,13 @@ int LuaOpenGL::CallList(lua_State* L)
 #if defined(__APPLE__)
 	const CoreDisplayList* cdl = LuaCoreDisplayLists::ResolveList(displayLists, listIndex);
 	if (cdl != nullptr) {
+		SMatrixStateData matrixStateData = displayLists.GetMatrixState(listIndex);
+		int error = GetLuaContextData(L)->glMatrixTracker.ApplyMatrixState(matrixStateData);
+		if (error != 0) {
+			luaL_error(L, "Matrix stack %sflow in gl.CallList", (error > 0) ? "over" : "under");
+		}
+		s_matrixMode2D = static_cast<GLenum>(matrixStateData.mode);
+
 		if (!s_recordingStack.empty()) {
 			// Inlining nested display list commands during recording
 			auto* cur = LuaCoreDisplayLists::FindListMutable(s_recordingStack.back());
