@@ -89,11 +89,29 @@ void CBasicWater::Draw()
 	if (!waterRendering->forceRendering && !readMap->HasVisibleWater())
 		return;
 
+#if defined(__APPLE__)
+	const bool coreProfile = PlatformShaderProfile::RequiresCoreShaderHeader();
+	GLboolean prevDepthMask = GL_TRUE;
+	GLint prevPolyMode[2] = { GL_FILL, GL_FILL };
+	if (coreProfile) {
+		glGetBooleanv(GL_DEPTH_WRITEMASK, &prevDepthMask);
+		glGetIntegerv(GL_POLYGON_MODE, prevPolyMode);
+	} else {
+		glPushAttrib(GL_FOG_BIT | GL_POLYGON_BIT | GL_ENABLE_BIT);
+		glDisable(GL_ALPHA_TEST);
+	}
+#else
 	glPushAttrib(GL_FOG_BIT | GL_POLYGON_BIT | GL_ENABLE_BIT);
-
 	glDisable(GL_ALPHA_TEST);
+#endif
+
 	glDepthMask(GL_FALSE);
+#if defined(__APPLE__)
+	if (!coreProfile)
+		glEnable(GL_TEXTURE_2D);
+#else
 	glEnable(GL_TEXTURE_2D);
+#endif
 
 	const auto& sky = ISky::GetSky();
 	sky->SetupFog();
@@ -110,5 +128,14 @@ void CBasicWater::Draw()
 
 	glBindTexture(GL_TEXTURE_2D,         0);
 
+#if defined(__APPLE__)
+	if (coreProfile) {
+		glPolygonMode(GL_FRONT_AND_BACK, static_cast<GLenum>(prevPolyMode[0]));
+		glDepthMask(prevDepthMask);
+	} else {
+		glPopAttrib();
+	}
+#else
 	glPopAttrib();
+#endif
 }

@@ -617,6 +617,165 @@ const GLbitfield AttribBits =
 
 #if defined(__APPLE__)
 static void ResetCore2DMatrixState();
+
+struct SavedCoreAttribState {
+	GLboolean depthTest = GL_FALSE;
+	GLboolean depthWriteMask = GL_TRUE;
+	GLint depthFunc = GL_LESS;
+	GLboolean depthClamp = GL_FALSE;
+	bool hasDepthClamp = false;
+
+	GLboolean colorWriteMask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
+
+	GLboolean blend = GL_FALSE;
+	GLint blendSrcRGB = GL_ONE;
+	GLint blendDstRGB = GL_ZERO;
+	GLint blendSrcAlpha = GL_ONE;
+	GLint blendDstAlpha = GL_ZERO;
+	GLint blendEqRGB = GL_FUNC_ADD;
+	GLint blendEqAlpha = GL_FUNC_ADD;
+
+	GLboolean colorLogicOp = GL_FALSE;
+	GLint logicOpMode = GL_COPY;
+
+	GLboolean cullFace = GL_FALSE;
+	GLint cullFaceMode = GL_BACK;
+	GLint frontFace = GL_CCW;
+
+	GLboolean scissorTest = GL_FALSE;
+	GLint scissorBox[4] = { 0, 0, 0, 0 };
+	GLint viewport[4] = { 0, 0, 0, 0 };
+
+	GLboolean stencilTest = GL_FALSE;
+	GLint stencilWriteMask = ~0;
+
+	GLint polygonMode[2] = { GL_FILL, GL_FILL };
+	GLboolean polygonOffsetFill = GL_FALSE;
+	GLboolean polygonOffsetLine = GL_FALSE;
+	GLboolean polygonOffsetPoint = GL_FALSE;
+	GLfloat polygonOffsetFactor = 0.0f;
+	GLfloat polygonOffsetUnits = 0.0f;
+
+	GLfloat lineWidth = 1.0f;
+	GLfloat pointSize = 1.0f;
+};
+
+static std::vector<SavedCoreAttribState> s_coreAttribStack;
+
+static void SetCoreCap(GLenum cap, GLboolean enabled)
+{
+	if (enabled)
+		glEnable(cap);
+	else
+		glDisable(cap);
+}
+
+static void PushCoreAttribState()
+{
+	SavedCoreAttribState s;
+	s.depthTest = glIsEnabled(GL_DEPTH_TEST);
+	glGetBooleanv(GL_DEPTH_WRITEMASK, &s.depthWriteMask);
+	glGetIntegerv(GL_DEPTH_FUNC, &s.depthFunc);
+	if (GLAD_GL_ARB_depth_clamp) {
+		s.hasDepthClamp = true;
+		s.depthClamp = glIsEnabled(GL_DEPTH_CLAMP);
+	}
+
+	glGetBooleanv(GL_COLOR_WRITEMASK, s.colorWriteMask);
+
+	s.blend = glIsEnabled(GL_BLEND);
+	glGetIntegerv(GL_BLEND_SRC_RGB, &s.blendSrcRGB);
+	glGetIntegerv(GL_BLEND_DST_RGB, &s.blendDstRGB);
+	glGetIntegerv(GL_BLEND_SRC_ALPHA, &s.blendSrcAlpha);
+	glGetIntegerv(GL_BLEND_DST_ALPHA, &s.blendDstAlpha);
+	glGetIntegerv(GL_BLEND_EQUATION_RGB, &s.blendEqRGB);
+	glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &s.blendEqAlpha);
+
+	s.colorLogicOp = glIsEnabled(GL_COLOR_LOGIC_OP);
+	glGetIntegerv(GL_LOGIC_OP_MODE, &s.logicOpMode);
+
+	s.cullFace = glIsEnabled(GL_CULL_FACE);
+	glGetIntegerv(GL_CULL_FACE_MODE, &s.cullFaceMode);
+	glGetIntegerv(GL_FRONT_FACE, &s.frontFace);
+
+	s.scissorTest = glIsEnabled(GL_SCISSOR_TEST);
+	glGetIntegerv(GL_SCISSOR_BOX, s.scissorBox);
+	glGetIntegerv(GL_VIEWPORT, s.viewport);
+
+	s.stencilTest = glIsEnabled(GL_STENCIL_TEST);
+	glGetIntegerv(GL_STENCIL_WRITEMASK, &s.stencilWriteMask);
+
+	glGetIntegerv(GL_POLYGON_MODE, s.polygonMode);
+	s.polygonOffsetFill = glIsEnabled(GL_POLYGON_OFFSET_FILL);
+	s.polygonOffsetLine = glIsEnabled(GL_POLYGON_OFFSET_LINE);
+	s.polygonOffsetPoint = glIsEnabled(GL_POLYGON_OFFSET_POINT);
+	glGetFloatv(GL_POLYGON_OFFSET_FACTOR, &s.polygonOffsetFactor);
+	glGetFloatv(GL_POLYGON_OFFSET_UNITS, &s.polygonOffsetUnits);
+
+	glGetFloatv(GL_LINE_WIDTH, &s.lineWidth);
+	glGetFloatv(GL_POINT_SIZE, &s.pointSize);
+
+	s_coreAttribStack.push_back(s);
+}
+
+static void PopCoreAttribState()
+{
+	if (s_coreAttribStack.empty())
+		return;
+
+	const SavedCoreAttribState s = s_coreAttribStack.back();
+	s_coreAttribStack.pop_back();
+
+	SetCoreCap(GL_DEPTH_TEST, s.depthTest);
+	glDepthMask(s.depthWriteMask);
+	glDepthFunc(static_cast<GLenum>(s.depthFunc));
+	if (s.hasDepthClamp)
+		SetCoreCap(GL_DEPTH_CLAMP, s.depthClamp);
+
+	glColorMask(s.colorWriteMask[0], s.colorWriteMask[1], s.colorWriteMask[2], s.colorWriteMask[3]);
+
+	SetCoreCap(GL_BLEND, s.blend);
+	if (IS_GL_FUNCTION_AVAILABLE(glBlendFuncSeparate)) {
+		glBlendFuncSeparate(
+			static_cast<GLenum>(s.blendSrcRGB),
+			static_cast<GLenum>(s.blendDstRGB),
+			static_cast<GLenum>(s.blendSrcAlpha),
+			static_cast<GLenum>(s.blendDstAlpha)
+		);
+	} else {
+		glBlendFunc(static_cast<GLenum>(s.blendSrcRGB), static_cast<GLenum>(s.blendDstRGB));
+	}
+	if (IS_GL_FUNCTION_AVAILABLE(glBlendEquationSeparate)) {
+		glBlendEquationSeparate(static_cast<GLenum>(s.blendEqRGB), static_cast<GLenum>(s.blendEqAlpha));
+	} else if (IS_GL_FUNCTION_AVAILABLE(glBlendEquation)) {
+		glBlendEquation(static_cast<GLenum>(s.blendEqRGB));
+	}
+
+	SetCoreCap(GL_COLOR_LOGIC_OP, s.colorLogicOp);
+	glLogicOp(static_cast<GLenum>(s.logicOpMode));
+
+	SetCoreCap(GL_CULL_FACE, s.cullFace);
+	glCullFace(static_cast<GLenum>(s.cullFaceMode));
+	glFrontFace(static_cast<GLenum>(s.frontFace));
+
+	SetCoreCap(GL_SCISSOR_TEST, s.scissorTest);
+	glScissor(s.scissorBox[0], s.scissorBox[1], s.scissorBox[2], s.scissorBox[3]);
+	glViewport(s.viewport[0], s.viewport[1], s.viewport[2], s.viewport[3]);
+
+	SetCoreCap(GL_STENCIL_TEST, s.stencilTest);
+	glStencilMask(static_cast<GLuint>(s.stencilWriteMask));
+
+	glPolygonMode(GL_FRONT_AND_BACK, static_cast<GLenum>(s.polygonMode[0]));
+	SetCoreCap(GL_POLYGON_OFFSET_FILL, s.polygonOffsetFill);
+	SetCoreCap(GL_POLYGON_OFFSET_LINE, s.polygonOffsetLine);
+	SetCoreCap(GL_POLYGON_OFFSET_POINT, s.polygonOffsetPoint);
+	glPolygonOffset(s.polygonOffsetFactor, s.polygonOffsetUnits);
+
+	if (s.lineWidth > 0.0f && s.lineWidth <= 1.0f)
+		glLineWidth(s.lineWidth);
+	if (s.pointSize > 0.0f)
+		glPointSize(s.pointSize);
+}
 #endif
 
 void LuaOpenGL::EnableCommon(DrawMode mode)
@@ -627,7 +786,14 @@ void LuaOpenGL::EnableCommon(DrawMode mode)
 	ResetCore2DMatrixState();
 #endif
 	if (safeMode) {
+#if defined(__APPLE__)
+		if (PlatformShaderProfile::RequiresCoreShaderHeader())
+			PushCoreAttribState();
+		else
+			glPushAttrib(AttribBits);
+#else
 		glPushAttrib(AttribBits);
+#endif
 		ResetGLState();
 	}
 	// FIXME  --  not needed by shadow or minimap   (use a WorldCommon ? )
@@ -646,7 +812,14 @@ void LuaOpenGL::DisableCommon(DrawMode mode)
 	ResetCore2DMatrixState();
 #endif
 	if (safeMode) {
+#if defined(__APPLE__)
+		if (PlatformShaderProfile::RequiresCoreShaderHeader())
+			PopCoreAttribState();
+		else
+			glPopAttrib();
+#else
 		glPopAttrib();
+#endif
 	}
 	if (IS_GL_FUNCTION_AVAILABLE(glUseProgram)) {
 		glUseProgram(0);
@@ -934,7 +1107,14 @@ void LuaOpenGL::DisableDrawInMiniMap()
 		DisableCommon(DRAW_MINIMAP);
 	} else {
 		if (safeMode) {
+#if defined(__APPLE__)
+			if (PlatformShaderProfile::RequiresCoreShaderHeader())
+				PopCoreAttribState();
+			else
+				glPopAttrib();
+#else
 			glPopAttrib();
+#endif
 		} else {
 			ResetGLState();
 		}
@@ -989,7 +1169,14 @@ void LuaOpenGL::DisableDrawInMiniMapBackground()
 		DisableCommon(DRAW_MINIMAP_BACKGROUND);
 	} else {
 		if (safeMode) {
+#if defined(__APPLE__)
+			if (PlatformShaderProfile::RequiresCoreShaderHeader())
+				PopCoreAttribState();
+			else
+				glPopAttrib();
+#else
 			glPopAttrib();
+#endif
 		} else {
 			ResetGLState();
 		}
