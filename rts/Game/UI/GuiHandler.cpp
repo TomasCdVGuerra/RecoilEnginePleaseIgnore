@@ -85,11 +85,19 @@ CGuiHandler::CGuiHandler()
 	autoShowMetal = mapInfo->gui.autoShowMetal;
 	useStencil = false;
 
-	if (GLAD_GL_ARB_depth_clamp) {
-		GLint stencilBits;
+#if defined(__APPLE__)
+	if (!PlatformShaderProfile::RequiresCoreShaderHeader() && GLAD_GL_ARB_depth_clamp) {
+		GLint stencilBits = 0;
 		glGetIntegerv(GL_STENCIL_BITS, &stencilBits);
 		useStencil = (stencilBits >= 1);
 	}
+#else
+	if (GLAD_GL_ARB_depth_clamp) {
+		GLint stencilBits = 0;
+		glGetIntegerv(GL_STENCIL_BITS, &stencilBits);
+		useStencil = (stencilBits >= 1);
+	}
+#endif
 
 	failedSound = sound->GetDefSoundId("FailedCommand");
 }
@@ -4101,9 +4109,11 @@ void CGuiHandler::DrawArea(float3 pos, float radius, const float* color)
 
 #if defined(__APPLE__)
 	if (PlatformShaderProfile::RequiresCoreShaderHeader()) {
+		const GLboolean cullFacePrev = glIsEnabled(GL_CULL_FACE);
 		glEnable(GL_BLEND);
 		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 		glDisable(GL_DEPTH_TEST);
+		glDisable(GL_CULL_FACE);
 
 		auto& rb = RenderBuffer::GetTypedRenderBuffer<VA_TYPE_0>();
 		rb.AssertSubmission();
@@ -4118,9 +4128,10 @@ void CGuiHandler::DrawArea(float3 pos, float radius, const float* color)
 			float3 p1(fastmath::cos(ang1) * radius, 0.0f, fastmath::sin(ang1) * radius);
 			p1 += pos;
 			p1.y = CGround::GetHeightAboveWater(p1.x, p1.z, false);
+			// CCW from above (+Y normal)
 			rb.AddVertex({ pos });
-			rb.AddVertex({ p0 });
 			rb.AddVertex({ p1 });
+			rb.AddVertex({ p0 });
 		}
 
 		auto& sh = rb.GetShader();
@@ -4129,6 +4140,10 @@ void CGuiHandler::DrawArea(float3 pos, float radius, const float* color)
 		rb.DrawArrays(GL_TRIANGLES);
 		sh.SetUniform("ucolor", 1.0f, 1.0f, 1.0f, 1.0f);
 		sh.Disable();
+
+		if (cullFacePrev)
+			glEnable(GL_CULL_FACE);
+		glEnable(GL_DEPTH_TEST);
 		return;
 	}
 #endif

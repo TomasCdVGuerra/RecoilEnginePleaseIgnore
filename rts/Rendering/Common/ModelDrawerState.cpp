@@ -13,6 +13,10 @@
 #include "Rendering/Env/SkyLight.h"
 #include "Rendering/GL/GeometryBuffer.h"
 #include "Rendering/GL/myGL.h"
+#if defined(__APPLE__)
+#include "Rendering/GL/RenderBuffers.h"
+#include <vector>
+#endif
 #include "Rendering/Common/ModelDrawerHelpers.h"
 #include "Rendering/Shaders/ShaderHandler.h"
 #include "Rendering/Shaders/Shader.h"
@@ -40,10 +44,45 @@ bool IModelDrawerState::SetTeamColor(int team, float alpha) const
 	return true;
 }
 
+#if defined(__APPLE__)
+namespace {
+	struct SavedOpaqueCoreState {
+		GLint polygonMode[2] = { GL_FILL, GL_FILL };
+		GLint cullFaceMode = GL_BACK;
+		GLboolean cullFace = GL_FALSE;
+	};
+
+	struct SavedAlphaCoreState {
+		GLint polygonMode[2] = { GL_FILL, GL_FILL };
+		GLboolean blend = GL_FALSE;
+		GLint blendSrcRGB = GL_ONE;
+		GLint blendDstRGB = GL_ZERO;
+		GLint blendSrcAlpha = GL_ONE;
+		GLint blendDstAlpha = GL_ZERO;
+		GLboolean depthMask = GL_TRUE;
+	};
+
+	std::vector<SavedOpaqueCoreState> s_opaqueCoreStateStack;
+	std::vector<SavedAlphaCoreState> s_alphaCoreStateStack;
+}
+#endif
+
 void IModelDrawerState::SetupOpaqueDrawing(bool deferredPass) const
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+#if defined(__APPLE__)
+	if (PlatformShaderProfile::RequiresCoreShaderHeader()) {
+		SavedOpaqueCoreState saved;
+		glGetIntegerv(GL_POLYGON_MODE, saved.polygonMode);
+		glGetIntegerv(GL_CULL_FACE_MODE, &saved.cullFaceMode);
+		saved.cullFace = glIsEnabled(GL_CULL_FACE);
+		s_opaqueCoreStateStack.push_back(saved);
+	} else {
+		glPushAttrib(GL_ENABLE_BIT | GL_POLYGON_BIT);
+	}
+#else
 	glPushAttrib(GL_ENABLE_BIT | GL_POLYGON_BIT);
+#endif
 	glPolygonMode(GL_FRONT_AND_BACK, GL_LINE * CModelDrawerConcept::WireFrameModeRef() + GL_FILL * (1 - CModelDrawerConcept::WireFrameModeRef()));
 
 	glCullFace(GL_BACK);
@@ -65,18 +104,57 @@ void IModelDrawerState::ResetOpaqueDrawing(bool deferredPass) const
 	if (IsLegacy())
 		glDisable(GL_ALPHA_TEST);
 
+#if defined(__APPLE__)
+	if (PlatformShaderProfile::RequiresCoreShaderHeader()) {
+		if (!s_opaqueCoreStateStack.empty()) {
+			const SavedOpaqueCoreState saved = s_opaqueCoreStateStack.back();
+			s_opaqueCoreStateStack.pop_back();
+			glPolygonMode(GL_FRONT_AND_BACK, static_cast<GLenum>(saved.polygonMode[0]));
+			glCullFace(static_cast<GLenum>(saved.cullFaceMode));
+			if (saved.cullFace)
+				glEnable(GL_CULL_FACE);
+			else
+				glDisable(GL_CULL_FACE);
+		}
+	} else {
+		glPopAttrib();
+	}
+#else
 	glPopAttrib();
+#endif
 }
 
 void IModelDrawerState::SetupAlphaDrawing(bool deferredPass) const
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+#if defined(__APPLE__)
+	const bool coreProfile = PlatformShaderProfile::RequiresCoreShaderHeader();
+	if (coreProfile) {
+		SavedAlphaCoreState saved;
+		glGetIntegerv(GL_POLYGON_MODE, saved.polygonMode);
+		saved.blend = glIsEnabled(GL_BLEND);
+		glGetIntegerv(GL_BLEND_SRC_RGB, &saved.blendSrcRGB);
+		glGetIntegerv(GL_BLEND_DST_RGB, &saved.blendDstRGB);
+		glGetIntegerv(GL_BLEND_SRC_ALPHA, &saved.blendSrcAlpha);
+		glGetIntegerv(GL_BLEND_DST_ALPHA, &saved.blendDstAlpha);
+		glGetBooleanv(GL_DEPTH_WRITEMASK, &saved.depthMask);
+		s_alphaCoreStateStack.push_back(saved);
+	} else {
+		glPushAttrib(GL_ENABLE_BIT | GL_DEPTH_BUFFER_BIT | GL_POLYGON_BIT | (GL_COLOR_BUFFER_BIT * IsLegacy()));
+	}
+#else
 	glPushAttrib(GL_ENABLE_BIT | GL_DEPTH_BUFFER_BIT | GL_POLYGON_BIT | (GL_COLOR_BUFFER_BIT * IsLegacy()));
+#endif
 	glPolygonMode(GL_FRONT_AND_BACK, GL_LINE * CModelDrawerConcept::WireFrameModeRef() + GL_FILL * (1 - CModelDrawerConcept::WireFrameModeRef()));
 
 	Enable(/*deferredPass always false*/ false, true);
 
+#if defined(__APPLE__)
+	if (!coreProfile)
+		glEnable(GL_TEXTURE_2D);
+#else
 	glEnable(GL_TEXTURE_2D);
+#endif
 	glEnable(GL_BLEND);
 	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
@@ -92,7 +170,30 @@ void IModelDrawerState::ResetAlphaDrawing(bool deferredPass) const
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	Disable(/*deferredPass*/ false);
+#if defined(__APPLE__)
+	if (PlatformShaderProfile::RequiresCoreShaderHeader()) {
+		if (!s_alphaCoreStateStack.empty()) {
+			const SavedAlphaCoreState saved = s_alphaCoreStateStack.back();
+			s_alphaCoreStateStack.pop_back();
+			glPolygonMode(GL_FRONT_AND_BACK, static_cast<GLenum>(saved.polygonMode[0]));
+			glBlendFuncSeparate(
+				static_cast<GLenum>(saved.blendSrcRGB),
+				static_cast<GLenum>(saved.blendDstRGB),
+				static_cast<GLenum>(saved.blendSrcAlpha),
+				static_cast<GLenum>(saved.blendDstAlpha)
+			);
+			if (saved.blend)
+				glEnable(GL_BLEND);
+			else
+				glDisable(GL_BLEND);
+			glDepthMask(saved.depthMask);
+		}
+	} else {
+		glPopAttrib();
+	}
+#else
 	glPopAttrib();
+#endif
 }
 
 
