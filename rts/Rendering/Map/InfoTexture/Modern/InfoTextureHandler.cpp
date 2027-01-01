@@ -11,6 +11,9 @@
 #include "Radar.h"
 
 #include "System/Misc/TracyDefs.h"
+#if defined(__APPLE__)
+#include "Rendering/GL/RenderBuffers.h"
+#endif
 
 
 
@@ -151,7 +154,12 @@ void CInfoTextureHandler::Update()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	glActiveTexture(GL_TEXTURE0);
+#if defined(__APPLE__)
+	if (!PlatformShaderProfile::RequiresCoreShaderHeader())
+		glEnable(GL_TEXTURE_2D);
+#else
 	glEnable(GL_TEXTURE_2D);
+#endif
 
 	for (auto& [name, tex] : infoTextures) {
 		// force first update except for combiner; hides visible uninitialized texmem

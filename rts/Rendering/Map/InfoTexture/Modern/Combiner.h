@@ -34,6 +34,10 @@ private:
 private:
 	bool disabled;
 	std::string curMode;
+#if defined(__APPLE__)
+	uint32_t coreQuadVao = 0;
+	uint32_t coreQuadVbo = 0;
+#endif
 };
 
 #endif // _INFO_TEXTURE_COMBINER_H
